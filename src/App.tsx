@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AryanWitnessView } from './components/AryanWitnessView';
-import { KajalPhoneView } from './components/KajalPhoneView';
-import { TelemetryDrawer, type TrajectoryPoint } from './components/TelemetryDrawer';
+import {
+  ControlPlanePanel,
+  type TrajectoryPoint,
+} from './components/ControlPlanePanel';
+import { EngineeringWorkbench } from './components/EngineeringWorkbench';
+import {
+  KajalPhoneView,
+  type TranscriptLineItem,
+} from './components/KajalPhoneView';
 import { TopControlBar } from './components/TopControlBar';
 import { SCENARIOS, type ScenarioId } from './data/scenarios';
-import { runTwelveCaseBenchmark, type BenchmarkSummary } from './engine/benchmark';
+import {
+  runTwelveCaseBenchmark,
+  type BenchmarkSummary,
+} from './engine/benchmark';
 import {
   createSignedPresenceToken,
   verifyChain,
@@ -18,6 +28,7 @@ import type {
   EngineSnapshot,
   SignedPresenceToken,
 } from './engine/types';
+import { useDirectAudioCapture } from './hooks/useDirectAudioCapture';
 import { useSpeechStream } from './hooks/useSpeechStream';
 import { cancelCallerSpeech, speakCallerLine } from './lib/callerSynth';
 import {
@@ -63,21 +74,34 @@ export function App() {
   const prevStateRef = useRef<EngineSnapshot['state']>('CALM');
   const watchVoicePlayedRef = useRef(false);
 
+  // Call Director refs for deterministic speech-synchronized pacing
+  const isPausedRef = useRef(false);
+  const stepModeRef = useRef(false);
+  const nextGateResolveRef = useRef<(() => void) | null>(null);
+  const delayCancelRef = useRef<(() => void) | null>(null);
+
   const [snapshot, setSnapshot] = useState<EngineSnapshot>(() =>
     engineRef.current.getSnapshot(),
   );
   const [trajectory, setTrajectory] = useState<TrajectoryPoint[]>([]);
+  const [transcriptLines, setTranscriptLines] = useState<TranscriptLineItem[]>(
+    [],
+  );
   const [lastTranscriptText, setLastTranscriptText] = useState('');
 
   const [activeScenarioId, setActiveScenarioId] = useState<ScenarioId | null>(
     null,
   );
   const [isScenarioRunning, setIsScenarioRunning] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [stepMode, setStepMode] = useState(false);
+  const [currentTurnIndex, setCurrentTurnIndex] = useState(0);
+  const [totalTurns, setTotalTurns] = useState(0);
+
   const [callActive, setCallActive] = useState(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [callerLabel, setCallerLabel] = useState('Incoming Call');
   const [callerSubtitle, setCallerSubtitle] = useState('Live Audio Stream');
-  const [liveCaption, setLiveCaption] = useState('');
 
   const [callerVoiceEnabled, setCallerVoiceEnabled] = useState(true);
   const callerVoiceEnabledRef = useRef(true);
@@ -105,7 +129,6 @@ export function App() {
   >(null);
   const [callEndedByUser, setCallEndedByUser] = useState(false);
 
-  const [isTelemetryOpen, setIsTelemetryOpen] = useState(false);
   const [tamperedChain, setTamperedChain] = useState<ChainBlock[] | null>(null);
   const [chainVerification, setChainVerification] =
     useState<ChainVerificationResult | null>(null);
@@ -113,7 +136,47 @@ export function App() {
     useState<BenchmarkSummary | null>(null);
   const [isRunningBenchmark, setIsRunningBenchmark] = useState(false);
 
-  // Initialize voice vault status & BroadcastChannel
+  const releaseWaiters = useCallback(() => {
+    if (delayCancelRef.current) {
+      const cancel = delayCancelRef.current;
+      delayCancelRef.current = null;
+      cancel();
+    }
+    if (nextGateResolveRef.current) {
+      const resolve = nextGateResolveRef.current;
+      nextGateResolveRef.current = null;
+      resolve();
+    }
+  }, []);
+
+  const cancellableWait = useCallback((ms: number) => {
+    return new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (delayCancelRef.current === cancel) {
+          delayCancelRef.current = null;
+        }
+        resolve();
+      }, ms);
+      const cancel = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      delayCancelRef.current = cancel;
+    });
+  }, []);
+
+  const waitForDirectorAdvance = useCallback(() => {
+    if (!isPausedRef.current && !stepModeRef.current) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      nextGateResolveRef.current = () => {
+        nextGateResolveRef.current = null;
+        resolve();
+      };
+    });
+  }, []);
+
   useEffect(() => {
     void resolveGuardianVoiceStatus().then(setVoiceStatus);
 
@@ -138,14 +201,14 @@ export function App() {
 
     return () => {
       cancelCallerSpeech();
+      releaseWaiters();
       channelRef.current?.close();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
       }
     };
-  }, []);
+  }, [releaseWaiters]);
 
-  // Ticking call timer while callActive is true
   useEffect(() => {
     if (!callActive) return;
     const id = window.setInterval(() => {
@@ -154,7 +217,6 @@ export function App() {
     return () => window.clearInterval(id);
   }, [callActive]);
 
-  // 2-Minute Calm Pause countdown
   useEffect(() => {
     if (calmPauseRemainingSec === null || calmPauseRemainingSec <= 0) return;
     const timer = window.setInterval(() => {
@@ -183,7 +245,6 @@ export function App() {
     }
   }, []);
 
-  // 2-Tier Voice Assurance transitions: WATCH/ALERT soft check-in, INTERVENE interrupts synthetic caller
   useEffect(() => {
     const prevState = prevStateRef.current;
     prevStateRef.current = snapshot.state;
@@ -203,6 +264,55 @@ export function App() {
     }
   }, [snapshot.state, triggerVoicePlayback]);
 
+  const applyEnginePayload = useCallback(
+    async (
+      text: string,
+      analyzePayload: AnalyzeResponse,
+      timestampMs: number,
+    ) => {
+      setCallActive(true);
+      setLastTranscriptText(text);
+
+      const nextSnapshot = await engineRef.current.ingestAnalyzeResult(
+        text,
+        analyzePayload,
+        timestampMs,
+      );
+
+      const spans = analyzePayload.signals.map((s) => s.evidenceSpan);
+      const isWarningOnly =
+        analyzePayload.signals.length > 0 &&
+        analyzePayload.signals.every(
+          (s) => s.polarity === 'warning' || s.tactic === 'BENIGN_ADVISORY',
+        );
+
+      setTranscriptLines((prev) => [
+        ...prev,
+        {
+          id: `t-${nextSnapshot.turnCount}-${timestampMs}`,
+          text,
+          highlightedSpans: spans,
+          isWarningOnly,
+        },
+      ]);
+
+      setSnapshot(nextSnapshot);
+      setTamperedChain(null);
+      setChainVerification(null);
+      setTrajectory((prev) => [
+        ...prev,
+        {
+          turn: nextSnapshot.turnCount,
+          cusumScore: nextSnapshot.cusum.score,
+          beliefC: nextSnapshot.dempsterShafer.beliefCoercive,
+          plausibilityC: nextSnapshot.dempsterShafer.plausibilityCoercive,
+        },
+      ]);
+      return nextSnapshot;
+    },
+    [],
+  );
+
   const ingestTranscriptChunk = useCallback(
     async (
       text: string,
@@ -212,12 +322,7 @@ export function App() {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      setCallActive(true);
-      setLiveCaption(trimmed);
-      setLastTranscriptText(trimmed);
-
       let analyzePayload: AnalyzeResponse;
-
       if (simulateOutageRef.current) {
         const t0 = performance.now();
         analyzePayload = {
@@ -254,56 +359,59 @@ export function App() {
         }
       }
 
-      const nextSnapshot = await engineRef.current.ingestAnalyzeResult(
-        trimmed,
-        analyzePayload,
-        timestampMs,
-      );
-      setSnapshot(nextSnapshot);
-      setTamperedChain(null);
-      setChainVerification(null);
-      setTrajectory((prev) => [
-        ...prev,
-        {
-          turn: nextSnapshot.turnCount,
-          cusumScore: nextSnapshot.cusum.score,
-          beliefC: nextSnapshot.dempsterShafer.beliefCoercive,
-          plausibilityC: nextSnapshot.dempsterShafer.plausibilityCoercive,
-        },
-      ]);
+      await applyEnginePayload(trimmed, analyzePayload, timestampMs);
     },
-    [],
+    [applyEnginePayload],
   );
 
   const {
     supported: micSupported,
-    isListening,
+    isListening: isListeningMic,
     interimText,
     error: micError,
-    toggleListening,
-    stopListening,
+    toggleListening: toggleWebSpeechMic,
+    stopListening: stopWebSpeechMic,
   } = useSpeechStream({
     onFinalChunk: (chunk) => ingestTranscriptChunk(chunk, 'mic'),
+  });
+
+  const {
+    supported: audioCaptureSupported,
+    isCapturing: isCapturingAudio,
+    isUploading: isUploadingAudio,
+    error: audioCaptureError,
+    toggleCapture: toggleDirectAudioCapture,
+    stopCapture: stopDirectAudioCapture,
+  } = useDirectAudioCapture({
+    onAudioAnalyzed: async (transcript, response) => {
+      await applyEnginePayload(transcript, response, Date.now());
+    },
   });
 
   function resetAllState(sessionLabel = 'live-session') {
     scenarioRunIdRef.current += 1;
     cancelCallerSpeech();
-    stopListening();
+    releaseWaiters();
+    stopWebSpeechMic();
+    stopDirectAudioCapture();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
+    isPausedRef.current = false;
+    setIsPaused(false);
     watchVoicePlayedRef.current = false;
     setIsVoicePlaying(false);
     setVoicePlayedOnMummaPhone(false);
     setIsScenarioRunning(false);
     setActiveScenarioId(null);
+    setCurrentTurnIndex(0);
+    setTotalTurns(0);
     setCallActive(false);
     setCallDurationSec(0);
     setCallerLabel('Incoming Call');
     setCallerSubtitle('Live Audio Stream');
-    setLiveCaption('');
+    setTranscriptLines([]);
     setLastTranscriptText('');
     setPresenceToken(null);
     setManualSafeWordSent(false);
@@ -325,6 +433,8 @@ export function App() {
     const scenario = SCENARIOS[id];
     setActiveScenarioId(id);
     setIsScenarioRunning(true);
+    setTotalTurns(scenario.turns.length);
+    setCurrentTurnIndex(0);
     setCallActive(true);
     setCallDurationSec(0);
     setCallerLabel(scenario.callerLabel);
@@ -334,23 +444,34 @@ export function App() {
     for (let i = 0; i < scenario.turns.length; i += 1) {
       if (scenarioRunIdRef.current !== runId) return;
       const turn = scenario.turns[i];
+      setCurrentTurnIndex(i + 1);
 
-      if (
-        callerVoiceEnabledRef.current &&
-        prevStateRef.current !== 'INTERVENE'
-      ) {
-        speakCallerLine(turn.text, true);
+      // (a) Strictly wait for speech synthesis to finish (or 2800ms if Caller: OFF)
+      if (callerVoiceEnabledRef.current) {
+        await speakCallerLine(turn.text, true);
+      } else {
+        await cancellableWait(2800);
       }
+      if (scenarioRunIdRef.current !== runId) return;
 
+      // (b) Run /api/analyze + 5-layer engine update
       await ingestTranscriptChunk(
         turn.text,
         'scenario',
         baseTime + turn.offsetMs,
       );
-
       if (scenarioRunIdRef.current !== runId) return;
+
+      // (c) Dramatic beat (900ms) or wait for Call Director advance before next turn
       if (i < scenario.turns.length - 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1600));
+        if (stepModeRef.current || isPausedRef.current) {
+          await waitForDirectorAdvance();
+        } else {
+          await cancellableWait(900);
+          if (isPausedRef.current) {
+            await waitForDirectorAdvance();
+          }
+        }
       }
     }
 
@@ -359,16 +480,61 @@ export function App() {
     }
   }
 
+  function handleTogglePause() {
+    setIsPaused((prev) => {
+      const next = !prev;
+      isPausedRef.current = next;
+      if (!next && nextGateResolveRef.current) {
+        const resolve = nextGateResolveRef.current;
+        nextGateResolveRef.current = null;
+        resolve();
+      }
+      return next;
+    });
+  }
+
+  function handleNextTurn() {
+    cancelCallerSpeech();
+    releaseWaiters();
+  }
+
+  function handleToggleStepMode() {
+    setStepMode((prev) => {
+      const next = !prev;
+      stepModeRef.current = next;
+      if (!next && !isPausedRef.current && nextGateResolveRef.current) {
+        const resolve = nextGateResolveRef.current;
+        nextGateResolveRef.current = null;
+        resolve();
+      }
+      return next;
+    });
+  }
+
+  function handleToggleAudioCapture() {
+    unlockAudio(audioRef.current);
+    stopWebSpeechMic();
+    if (!isCapturingAudio) {
+      cancelCallerSpeech();
+      setCallActive(true);
+      setCallDurationSec(0);
+      setCallerLabel('Speaker Call · Direct Audio→Gemini');
+      setCallerSubtitle('6s Multimodal Chunks · Works on Brave/Chrome');
+    }
+    toggleDirectAudioCapture();
+  }
+
   function handleToggleMic() {
     unlockAudio(audioRef.current);
-    if (!isListening) {
+    stopDirectAudioCapture();
+    if (!isListeningMic) {
       cancelCallerSpeech();
       setCallActive(true);
       setCallDurationSec(0);
       setCallerLabel('Speaker Call · Live Mic (en-IN)');
       setCallerSubtitle('Chrome Web Speech Stream');
     }
-    toggleListening();
+    toggleWebSpeechMic();
   }
 
   function handleToggleCallerVoice() {
@@ -437,9 +603,11 @@ export function App() {
 
   function handleHangUpAndCallAryan() {
     cancelCallerSpeech();
+    releaseWaiters();
     setCallEndedByUser(true);
     setCallActive(false);
-    stopListening();
+    stopWebSpeechMic();
+    stopDirectAudioCapture();
     scenarioRunIdRef.current += 1;
     setIsScenarioRunning(false);
   }
@@ -514,32 +682,36 @@ export function App() {
       <TopControlBar
         activeScenarioId={activeScenarioId}
         isScenarioRunning={isScenarioRunning}
-        isListening={isListening}
+        isListeningMic={isListeningMic}
         micSupported={micSupported}
-        micError={micError}
+        isCapturingAudio={isCapturingAudio}
+        isUploadingAudio={isUploadingAudio}
+        audioCaptureSupported={audioCaptureSupported}
+        micOrAudioError={audioCaptureError || micError}
         callerVoiceEnabled={callerVoiceEnabled}
         simulateOutage={simulateOutage}
-        isTelemetryOpen={isTelemetryOpen}
         onRunScenario={(id) => void handleRunScenario(id)}
+        onToggleAudioCapture={handleToggleAudioCapture}
         onToggleMic={handleToggleMic}
         onToggleCallerVoice={handleToggleCallerVoice}
         onToggleOutage={() => setSimulateOutage((prev) => !prev)}
         onSubmitCustomText={handleSubmitCustomText}
         onReset={() => resetAllState()}
-        onToggleTelemetry={() => setIsTelemetryOpen((prev) => !prev)}
       />
 
-      {/* Centered Split-Phone Stage */}
-      <main className="flex flex-1 flex-col items-center justify-center px-4 py-3">
-        <div className="flex w-full max-w-[840px] flex-col items-center justify-center gap-7 lg:flex-row lg:items-start">
+      {/* Always-Visible 3-Column Live Control-Plane Stage */}
+      <main className="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2">
+        <div className="grid grid-cols-1 items-start justify-items-center gap-4 xl:grid-cols-[360px_minmax(0,1fr)_360px]">
           <KajalPhoneView
             shieldState={snapshot.state}
             callActive={callActive}
             callDurationSec={callDurationSec}
-            isListeningMic={isListening}
+            isListeningMic={isListeningMic}
+            isCapturingAudio={isCapturingAudio}
+            isUploadingAudio={isUploadingAudio}
             callerLabel={callerLabel}
             callerSubtitle={callerSubtitle}
-            liveCaption={liveCaption}
+            transcriptLines={transcriptLines}
             interimCaption={interimText}
             realityAnchor={snapshot.realityAnchor}
             safeWordActive={safeWordActive}
@@ -553,6 +725,20 @@ export function App() {
             onReplayVoice={(tier) => void triggerVoicePlayback(tier)}
             onHangUpAndCallAryan={handleHangUpAndCallAryan}
             onDownloadInterceptionRecord={handleDownloadInterceptionRecord}
+          />
+
+          <ControlPlanePanel
+            snapshot={snapshot}
+            trajectory={trajectory}
+            lastTranscriptText={lastTranscriptText}
+            isScenarioRunning={isScenarioRunning}
+            isPaused={isPaused}
+            stepMode={stepMode}
+            currentTurnIndex={currentTurnIndex}
+            totalTurns={totalTurns}
+            onTogglePause={handleTogglePause}
+            onNextTurn={handleNextTurn}
+            onToggleStepMode={handleToggleStepMode}
           />
 
           <AryanWitnessView
@@ -571,9 +757,14 @@ export function App() {
             }
             onSaveSafeWord={handleSaveSafeWord}
             onChangeCustomPresenceMessage={setCustomPresenceMessage}
-            onPauseLiveMic={stopListening}
+            onPauseLiveMic={() => {
+              stopWebSpeechMic();
+              stopDirectAudioCapture();
+            }}
             onSaveCustomVoice={handleSaveCustomVoice}
-            onTestPlayCustomVoice={() => void testPlayCustomVoice(audioRef.current)}
+            onTestPlayCustomVoice={() =>
+              void testPlayCustomVoice(audioRef.current)
+            }
             onClearCustomVoice={handleClearCustomVoice}
             onStepIntoRoom={() => void handleStepIntoRoom()}
             onSendSafeWord={handleSendSafeWord}
@@ -581,22 +772,21 @@ export function App() {
           />
         </div>
 
-        <p className="mt-2.5 max-w-2xl text-center text-[11px] text-[#5C5952]">
-          Dual-phone evaluation stage · Production architecture runs as a
-          single-phone background companion on Mumma&apos;s handset.
+        <p className="mt-2.5 text-center text-[11px] text-[#5C5952]">
+          Dual-phone evaluation stage + live formal control plane · Production
+          architecture runs as a single-phone background companion on Mumma&apos;s
+          handset.
         </p>
       </main>
 
-      <TelemetryDrawer
-        snapshot={snapshot}
-        trajectory={trajectory}
-        lastTranscriptText={lastTranscriptText}
-        isOpen={isTelemetryOpen}
+      {/* Scrollable Below-the-Fold Engineering & Red-Team Workbench */}
+      <EngineeringWorkbench
+        chain={tamperedChain ?? snapshot.evidenceChain}
+        chainHeadHash={snapshot.chainHeadHash}
         isTampered={tamperedChain !== null}
         chainVerification={chainVerification}
         benchmarkSummary={benchmarkSummary}
         isRunningBenchmark={isRunningBenchmark}
-        onToggleOpen={() => setIsTelemetryOpen((prev) => !prev)}
         onVerifyChain={() => void handleVerifyChain()}
         onTamperBlock={handleTamperBlock}
         onRunBenchmark={() => void handleRunBenchmark()}

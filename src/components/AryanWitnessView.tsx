@@ -186,7 +186,7 @@ export function AryanWitnessView({
   return (
     <section
       aria-label="Aryan's Witness Room for Mumma"
-      className="relative flex h-[calc(100vh-148px)] min-h-[520px] max-h-[680px] w-full max-w-[390px] flex-col overflow-hidden rounded-[36px] border border-[#2E3338] bg-[#16181A] text-[#F3F4F6] shadow-[0_20px_50px_rgba(22,24,26,0.28)]"
+      className="relative flex h-[calc(100vh-148px)] min-h-[540px] max-h-[680px] w-full max-w-[390px] xl:max-w-[360px] flex-col overflow-hidden rounded-[36px] border border-[#2E3338] bg-[#16181A] text-[#F3F4F6] shadow-[0_20px_50px_rgba(22,24,26,0.28)]"
     >
       {/* Top Modular Header */}
       <div className="flex shrink-0 items-center justify-between border-b border-[#2E3338] px-5 pt-4 pb-3">

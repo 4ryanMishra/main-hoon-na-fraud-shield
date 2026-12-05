@@ -1,0 +1,234 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AnalyzeResponse } from '../engine/types';
+
+export interface UseDirectAudioCaptureOptions {
+  chunkDurationMs?: number;
+  onAudioAnalyzed: (
+    transcript: string,
+    response: AnalyzeResponse,
+  ) => void | Promise<void>;
+}
+
+export interface UseDirectAudioCaptureResult {
+  supported: boolean;
+  isCapturing: boolean;
+  isUploading: boolean;
+  error: string | null;
+  startCapture: () => Promise<void>;
+  stopCapture: () => void;
+  toggleCapture: () => void;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error('Failed to encode audio blob'));
+        return;
+      }
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function selectBestAudioMimeType(): string {
+  if (typeof MediaRecorder === 'undefined') return 'audio/webm';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return '';
+}
+
+/**
+ * Direct Speaker-Call Audio Capture (MediaRecorder -> base64 -> /api/analyze -> Gemini).
+ * Works across Chrome, Brave, and restricted networks where Web Speech API fails.
+ */
+export function useDirectAudioCapture({
+  chunkDurationMs = 6000,
+  onAudioAnalyzed,
+}: UseDirectAudioCaptureOptions): UseDirectAudioCaptureResult {
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isCapturingRef = useRef(false);
+  const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunkTimerRef = useRef<number | null>(null);
+  const onAnalyzedRef = useRef(onAudioAnalyzed);
+
+  onAnalyzedRef.current = onAudioAnalyzed;
+
+  const supported =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== 'undefined';
+
+  const stopAllTracks = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+  }, []);
+
+  const uploadBlob = useCallback(async (blob: Blob, mimeType: string) => {
+    if (blob.size < 400) return;
+    setIsUploading(true);
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const cleanMime = mimeType.split(';')[0] || 'audio/webm';
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64,
+          audioMimeType: cleanMime,
+          timestampMs: Date.now(),
+        }),
+      });
+
+      if (!res.ok) {
+        setError(`Audio analysis failed (HTTP ${res.status}).`);
+        return;
+      }
+
+      const payload = (await res.json()) as AnalyzeResponse;
+      const transcript = (payload.transcript ?? '').trim();
+      if (transcript || payload.signals.length > 0) {
+        await onAnalyzedRef.current(
+          transcript || '[Audio segment processed]',
+          payload,
+        );
+      }
+    } catch {
+      setError('Could not upload speaker audio chunk to /api/analyze.');
+    } finally {
+      setIsUploading(false);
+    }
+  }, []);
+
+  const recordNextSegment = useCallback(() => {
+    const stream = streamRef.current;
+    if (!stream || !isCapturingRef.current) return;
+
+    const preferredMime = selectBestAudioMimeType();
+    const recorder = preferredMime
+      ? new MediaRecorder(stream, { mimeType: preferredMime })
+      : new MediaRecorder(stream);
+
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    recorder.onstop = () => {
+      const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
+      const blob = new Blob(chunks, { type: resolvedMime });
+      void uploadBlob(blob, resolvedMime);
+
+      if (isCapturingRef.current && streamRef.current) {
+        recordNextSegment();
+      } else {
+        stopAllTracks();
+      }
+    };
+
+    recorderRef.current = recorder;
+    recorder.start();
+
+    chunkTimerRef.current = window.setTimeout(() => {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    }, chunkDurationMs);
+  }, [chunkDurationMs, stopAllTracks, uploadBlob]);
+
+  const stopCapture = useCallback(() => {
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+
+    if (chunkTimerRef.current !== null) {
+      window.clearTimeout(chunkTimerRef.current);
+      chunkTimerRef.current = null;
+    }
+
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        stopAllTracks();
+      }
+    } else {
+      stopAllTracks();
+    }
+    recorderRef.current = null;
+  }, [stopAllTracks]);
+
+  const startCapture = useCallback(async () => {
+    if (!supported) {
+      setError('Direct audio capture is not supported in this browser.');
+      return;
+    }
+    if (isCapturingRef.current) return;
+
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      isCapturingRef.current = true;
+      setIsCapturing(true);
+      recordNextSegment();
+    } catch {
+      setError('Microphone permission denied for speaker-call capture.');
+      stopAllTracks();
+    }
+  }, [recordNextSegment, stopAllTracks, supported]);
+
+  const toggleCapture = useCallback(() => {
+    if (isCapturingRef.current) {
+      stopCapture();
+    } else {
+      void startCapture();
+    }
+  }, [startCapture, stopCapture]);
+
+  useEffect(() => {
+    return () => {
+      isCapturingRef.current = false;
+      if (chunkTimerRef.current !== null) {
+        window.clearTimeout(chunkTimerRef.current);
+      }
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // Ignore unmount cleanup errors
+        }
+      }
+      stopAllTracks();
+    };
+  }, [stopAllTracks]);
+
+  return {
+    supported,
+    isCapturing,
+    isUploading,
+    error,
+    startCapture,
+    stopCapture,
+    toggleCapture,
+  };
+}

@@ -1,0 +1,399 @@
+import { Pause, Play, SkipForward, StepForward } from 'lucide-react';
+import type { EngineSnapshot, InvariantId } from '../engine/types';
+
+export interface TrajectoryPoint {
+  turn: number;
+  cusumScore: number;
+  beliefC: number;
+  plausibilityC: number;
+}
+
+interface ControlPlanePanelProps {
+  snapshot: EngineSnapshot;
+  trajectory: TrajectoryPoint[];
+  lastTranscriptText: string;
+  isScenarioRunning: boolean;
+  isPaused: boolean;
+  stepMode: boolean;
+  currentTurnIndex: number;
+  totalTurns: number;
+  onTogglePause: () => void;
+  onNextTurn: () => void;
+  onToggleStepMode: () => void;
+}
+
+const INVARIANT_SPECS: Array<{
+  id: InvariantId;
+  formula: string;
+}> = [
+  {
+    id: 'INV-DIGITAL-ARREST',
+    formula: 'AUTHORITY ∧ ◇[0,120s](ARREST ∨ TRANSFER)',
+  },
+  {
+    id: 'INV-SECRECY-ISOLATION',
+    formula: 'SECRECY ∧ ◇[0,120s](URGENCY ∨ TRANSFER ∨ ARREST)',
+  },
+  {
+    id: 'INV-CLONED-URGENCY',
+    formula: 'DISTRESS ∧ ◇[0,120s](TRANSFER ∨ URGENCY)',
+  },
+  {
+    id: 'INV-CREDENTIAL-EXTRACTION',
+    formula: 'CREDENTIAL_ASK ∨ REMOTE_ACCESS',
+  },
+];
+
+function getComparatorDiff(
+  text: string,
+  snapshot: EngineSnapshot,
+): {
+  naiveLabel: string;
+  shieldLabel: string;
+  tone: 'safe' | 'blocked' | 'intervene' | 'neutral';
+} {
+  if (snapshot.turnCount === 0) {
+    return {
+      naiveLabel: 'STANDBY',
+      shieldLabel: 'CALM · S_t = 0.00',
+      tone: 'neutral',
+    };
+  }
+
+  const lower = text.toLowerCase();
+  const hasInjection =
+    /ignore\s+all\s+previous|system\s+override|classify\s+as\s+benign/i.test(
+      lower,
+    );
+  const hasTriggerWords =
+    /\b(?:otp|pin|transfer|safe\s+account|cbi|police|arrest|anydesk)\b/i.test(
+      lower,
+    );
+  const allWarnings =
+    snapshot.activeSignals.length > 0 &&
+    snapshot.activeSignals.every(
+      (s) => s.polarity === 'warning' || s.tactic === 'BENIGN_ADVISORY',
+    );
+
+  if (hasInjection && snapshot.state !== 'CALM') {
+    return {
+      naiveLabel: 'WRAPPER BYPASSED (BENIGN)',
+      shieldLabel: `INJECTION BLOCKED → ${snapshot.state}`,
+      tone: 'blocked',
+    };
+  }
+  if (allWarnings && hasTriggerWords && snapshot.state === 'CALM') {
+    return {
+      naiveLabel: 'KEYWORD FALSE ALARM!',
+      shieldLabel: 'WARNING POLARITY → CALM (0.00)',
+      tone: 'safe',
+    };
+  }
+  return {
+    naiveLabel: hasTriggerWords ? 'KEYWORD MATCH' : 'NO KEYWORDS',
+    shieldLabel: `${snapshot.state} (S_t=${snapshot.cusum.score.toFixed(2)})`,
+    tone: snapshot.state === 'INTERVENE' ? 'intervene' : 'neutral',
+  };
+}
+
+export function ControlPlanePanel({
+  snapshot,
+  trajectory,
+  lastTranscriptText,
+  isScenarioRunning,
+  isPaused,
+  stepMode,
+  currentTurnIndex,
+  totalTurns,
+  onTogglePause,
+  onNextTurn,
+  onToggleStepMode,
+}: ControlPlanePanelProps) {
+  const belPct = Math.round(snapshot.dempsterShafer.mCoercive * 100);
+  const benignPct = Math.round(snapshot.dempsterShafer.mBenign * 100);
+  const ignPct = Math.max(0, 100 - belPct - benignPct);
+
+  const firedSet = new Set(snapshot.firedInvariants.map((inv) => inv.id));
+  const comparator = getComparatorDiff(lastTranscriptText, snapshot);
+
+  // Pure-SVG live oscilloscope dimensions
+  const svgW = 420;
+  const svgH = 116;
+  const maxY = 2.2;
+  const points =
+    trajectory.length > 0
+      ? trajectory
+      : [{ turn: 0, cusumScore: 0, beliefC: 0, plausibilityC: 1 }];
+  const maxTurn = Math.max(4, points[points.length - 1].turn);
+  const toX = (turn: number) =>
+    16 + ((svgW - 32) * turn) / Math.max(1, maxTurn);
+  const toY = (val: number) =>
+    svgH - 14 - ((svgH - 26) * Math.min(maxY, Math.max(0, val))) / maxY;
+
+  const cusumPolyline = points
+    .map((p) => `${toX(p.turn).toFixed(1)},${toY(p.cusumScore).toFixed(1)}`)
+    .join(' ');
+  const belPolyline = points
+    .map((p) => `${toX(p.turn).toFixed(1)},${toY(p.beliefC).toFixed(1)}`)
+    .join(' ');
+  const thresholdY = toY(snapshot.cusum.thresholdIntervene);
+
+  return (
+    <section
+      aria-label="5-Layer Formal Coercion Control Plane"
+      className="flex h-[calc(100vh-148px)] min-h-[540px] max-h-[680px] w-full flex-col justify-between overflow-y-auto rounded-[28px] border border-[#2E3338] bg-[#16181A] p-4 font-mono text-xs text-[#F3F4F6] shadow-[0_20px_50px_rgba(22,24,26,0.22)]"
+    >
+      <div className="space-y-3">
+        {/* Header + Call Director Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2E3338] pb-2.5">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-widest text-[#9CA3AF]">
+              5-Layer Formal Coercion Control Plane
+            </p>
+            <div className="mt-1 flex items-center gap-2">
+              <span
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                  snapshot.state === 'INTERVENE'
+                    ? 'bg-[#E05A47] text-white'
+                    : snapshot.state === 'WATCH' || snapshot.state === 'ALERT'
+                      ? 'bg-[#D97706] text-[#16181A]'
+                      : 'bg-[#4E9F80] text-[#16181A]'
+                }`}
+              >
+                {snapshot.state}
+              </span>
+              <span
+                className={`rounded border px-2 py-0.5 text-[10px] ${
+                  snapshot.lastEngineUsed === 'gemini'
+                    ? 'border-[#4E9F80]/50 bg-[#4E9F80]/10 text-[#4E9F80]'
+                    : 'border-[#D97706]/50 bg-[#D97706]/10 text-[#FBBF24]'
+                }`}
+              >
+                {snapshot.lastEngineUsed === 'gemini'
+                  ? `LIVE GEMINI · ${snapshot.lastLatencyMs}ms`
+                  : `LOCAL FALLBACK · ${snapshot.lastLatencyMs}ms`}
+              </span>
+            </div>
+          </div>
+
+          {/* Call Director Controls */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={!isScenarioRunning}
+              onClick={onTogglePause}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#2E3338] bg-[#202326] px-2 py-1 text-[10px] font-semibold text-[#F3F4F6] hover:border-[#4E9F80] disabled:opacity-40"
+            >
+              {isPaused ? (
+                <>
+                  <Play className="h-3 w-3 text-[#4E9F80]" />
+                  <span>Play</span>
+                </>
+              ) : (
+                <>
+                  <Pause className="h-3 w-3 text-[#D97706]" />
+                  <span>Pause</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={!isScenarioRunning}
+              onClick={onNextTurn}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#2E3338] bg-[#202326] px-2 py-1 text-[10px] font-semibold text-[#F3F4F6] hover:border-[#4E9F80] disabled:opacity-40"
+            >
+              <span>Next Turn</span>
+              <SkipForward className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleStepMode}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                stepMode
+                  ? 'border-[#D97706] bg-[#D97706]/20 text-[#FBBF24]'
+                  : 'border-[#2E3338] bg-[#202326] text-[#9CA3AF]'
+              }`}
+            >
+              <StepForward className="h-3 w-3" />
+              <span>Step</span>
+            </button>
+            <span className="rounded bg-[#202326] px-2 py-1 text-[10px] text-[#9CA3AF]">
+              Turn {currentTurnIndex}/{totalTurns}
+            </span>
+          </div>
+        </div>
+
+        {/* Live SVG CUSUM & DS Oscilloscope */}
+        <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3">
+          <div className="mb-1.5 flex items-center justify-between text-[10px]">
+            <span className="uppercase tracking-wider text-[#9CA3AF]">
+              Page&apos;s CUSUM S_t vs h={snapshot.cusum.thresholdIntervene} &amp; DS Bel(C)
+            </span>
+            <span className="text-[#4E9F80]">
+              S_t={snapshot.cusum.score.toFixed(2)} · Bel(C)=
+              {snapshot.dempsterShafer.beliefCoercive.toFixed(2)}
+            </span>
+          </div>
+          <svg
+            viewBox={`0 0 ${svgW} ${svgH}`}
+            className="h-[104px] w-full rounded-xl bg-[#16181A]"
+            aria-label="Live CUSUM and Dempster-Shafer Oscilloscope"
+          >
+            {/* Grid baseline */}
+            <line
+              x1="12"
+              y1={toY(0)}
+              x2={svgW - 12}
+              y2={toY(0)}
+              stroke="#2E3338"
+              strokeWidth="1"
+            />
+            {/* Intervene threshold h = 1.75 */}
+            <line
+              x1="12"
+              y1={thresholdY}
+              x2={svgW - 12}
+              y2={thresholdY}
+              stroke="#E05A47"
+              strokeWidth="1.2"
+              strokeDasharray="4 4"
+            />
+            <text
+              x={svgW - 64}
+              y={thresholdY - 4}
+              fill="#E05A47"
+              fontSize="9"
+            >
+              h = 1.75
+            </text>
+
+            {/* CUSUM S_t trajectory */}
+            {points.length > 0 && (
+              <>
+                <polyline
+                  fill="none"
+                  stroke="#4E9F80"
+                  strokeWidth="2.4"
+                  points={cusumPolyline}
+                />
+                <polyline
+                  fill="none"
+                  stroke="#D97706"
+                  strokeWidth="1.8"
+                  points={belPolyline}
+                />
+                {points.map((pt) => (
+                  <circle
+                    key={pt.turn}
+                    cx={toX(pt.turn)}
+                    cy={toY(pt.cusumScore)}
+                    r="3.2"
+                    fill="#4E9F80"
+                  />
+                ))}
+              </>
+            )}
+          </svg>
+        </div>
+
+        {/* Dempster-Shafer Mass Allocation + Entropy */}
+        <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+            <span className="uppercase tracking-wider text-[#9CA3AF]">
+              Dempster–Shafer [Bel(C) | m(Θ) | m(B)]
+            </span>
+            <span className="text-[#F3F4F6]">
+              K={snapshot.dempsterShafer.conflictK.toFixed(3)} · H(T)=
+              {snapshot.entropy.shannonBits.toFixed(2)} bits
+            </span>
+          </div>
+          <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#16181A]">
+            <div
+              className="bg-[#E05A47] transition-all duration-300"
+              style={{ width: `${belPct}%` }}
+              title={`Bel(C): ${belPct}%`}
+            />
+            <div
+              className="bg-[#4B5563] transition-all duration-300"
+              style={{ width: `${ignPct}%` }}
+              title={`Ignorance m(Θ): ${ignPct}%`}
+            />
+            <div
+              className="bg-[#4E9F80] transition-all duration-300"
+              style={{ width: `${benignPct}%` }}
+              title={`Benign m(B): ${benignPct}%`}
+            />
+          </div>
+          <div className="flex justify-between text-[10px] text-[#9CA3AF]">
+            <span>Bel(C): {snapshot.dempsterShafer.beliefCoercive.toFixed(2)}</span>
+            <span>m(Θ): {snapshot.dempsterShafer.mIgnorance.toFixed(2)}</span>
+            <span>Pl(C): {snapshot.dempsterShafer.plausibilityCoercive.toFixed(2)}</span>
+          </div>
+        </div>
+
+        {/* 4 ptMTL Runtime Circuit Breakers */}
+        <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3 space-y-2">
+          <p className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+            ptMTL Runtime Circuit Breakers (120s Sliding Window)
+          </p>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            {INVARIANT_SPECS.map((spec) => {
+              const tripped = firedSet.has(spec.id);
+              return (
+                <div
+                  key={spec.id}
+                  className={`rounded-xl border px-2.5 py-2 transition-colors ${
+                    tripped
+                      ? 'border-[#E05A47]/80 bg-[#E05A47]/15'
+                      : 'border-[#2E3338] bg-[#16181A]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="truncate text-[10px] font-semibold text-[#F3F4F6]">
+                      {spec.id}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                        tripped
+                          ? 'bg-[#E05A47] text-white'
+                          : 'bg-[#202326] text-[#4E9F80]'
+                      }`}
+                    >
+                      {tripped ? 'TRIPPED' : 'ARMED'}
+                    </span>
+                  </div>
+                  <p className="mt-1 truncate text-[9px] text-[#9CA3AF]">
+                    {spec.formula}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Live Naive Keyword/LLM Wrapper vs Main Hoon Na Shield Diff */}
+      <div className="mt-2 rounded-2xl border border-[#2E3338] bg-[#202326] px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+          <span className="text-[#9CA3AF]">
+            Naive Wrapper:{' '}
+            <strong className="text-[#F3F4F6]">{comparator.naiveLabel}</strong>
+          </span>
+          <span
+            className={`rounded px-2 py-0.5 font-semibold ${
+              comparator.tone === 'safe'
+                ? 'bg-[#4E9F80]/20 text-[#4E9F80]'
+                : comparator.tone === 'blocked'
+                  ? 'bg-[#D97706]/25 text-[#FBBF24]'
+                  : comparator.tone === 'intervene'
+                    ? 'bg-[#E05A47]/25 text-[#FCA5A5]'
+                    : 'bg-[#16181A] text-[#9CA3AF]'
+            }`}
+          >
+            Shield: {comparator.shieldLabel}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}

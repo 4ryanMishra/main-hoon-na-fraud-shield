@@ -23,6 +23,7 @@ export interface ExtractedSignal {
 
 export interface AnalyzeResponse {
   signals: ExtractedSignal[];
+  transcript?: string;
   engine: 'gemini' | 'fallback';
   latencyMs: number;
   fallbackReason?: string;

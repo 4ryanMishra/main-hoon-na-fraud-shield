@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import {
-  Activity,
   FileText,
   Mic,
   MicOff,
+  Radio,
   RotateCcw,
   ShieldCheck,
   Volume2,
@@ -17,37 +17,48 @@ import { SCENARIO_LIST, type ScenarioId } from '../data/scenarios';
 interface TopControlBarProps {
   activeScenarioId: ScenarioId | null;
   isScenarioRunning: boolean;
-  isListening: boolean;
+  isListeningMic: boolean;
   micSupported: boolean;
-  micError: string | null;
+  isCapturingAudio: boolean;
+  isUploadingAudio: boolean;
+  audioCaptureSupported: boolean;
+  micOrAudioError: string | null;
   callerVoiceEnabled: boolean;
   simulateOutage: boolean;
-  isTelemetryOpen: boolean;
   onRunScenario: (id: ScenarioId) => void;
+  onToggleAudioCapture: () => void;
   onToggleMic: () => void;
   onToggleCallerVoice: () => void;
   onToggleOutage: () => void;
   onSubmitCustomText: (text: string) => void;
   onReset: () => void;
-  onToggleTelemetry: () => void;
 }
+
+const COMPACT_SCENARIO_LABELS: Record<ScenarioId, string> = {
+  'digital-arrest': 'Digital Arrest',
+  'cloned-relative': 'Cloned Relative',
+  'benign-bank': 'Safe Bank Call',
+  'prompt-injection': 'Prompt Injection',
+};
 
 export function TopControlBar({
   activeScenarioId,
   isScenarioRunning,
-  isListening,
+  isListeningMic,
   micSupported,
-  micError,
+  isCapturingAudio,
+  isUploadingAudio,
+  audioCaptureSupported,
+  micOrAudioError,
   callerVoiceEnabled,
   simulateOutage,
-  isTelemetryOpen,
   onRunScenario,
+  onToggleAudioCapture,
   onToggleMic,
   onToggleCallerVoice,
   onToggleOutage,
   onSubmitCustomText,
   onReset,
-  onToggleTelemetry,
 }: TopControlBarProps) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [customLine, setCustomLine] = useState('');
@@ -63,29 +74,33 @@ export function TopControlBar({
 
   return (
     <header className="relative z-30 border-b border-[#D8D2C5] bg-[#F2EFE9]/95 backdrop-blur-sm">
-      <div className="mx-auto flex min-h-[60px] max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-2 lg:flex-nowrap lg:px-5">
-        {/* Left: Brand Lockup */}
-        <div className="flex items-center gap-2.5 shrink-0">
+      <div className="mx-auto flex min-h-[58px] max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-1.5 xl:flex-nowrap">
+        {/* Left: Compact Brand Lockup */}
+        <div className="flex shrink-0 items-center gap-2">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#244F40] text-[#FAF8F4]">
             <ShieldCheck className="h-4 w-4" />
           </div>
-          <div>
+          <div className="leading-tight">
             <div className="flex items-center gap-1.5">
-              <span className="font-serif text-base font-semibold tracking-tight text-[#1C1B18]">
+              <span className="font-serif text-base font-semibold tracking-tight text-[#1C1B18] whitespace-nowrap">
                 Main Hoon Na
               </span>
-              <span className="rounded-full border border-[#D8D2C5] bg-[#FAF8F4] px-2 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[#244F40]">
-                STAGE 02 · THE HOOK
+              <span className="rounded-full border border-[#D8D2C5] bg-[#FAF8F4] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[#244F40] whitespace-nowrap">
+                STAGE 02
               </span>
             </div>
-            <p className="text-[11px] text-[#5C5952]">
-              I&apos;m Right Here · Live Coercion Shield
+            <p className="text-[10px] text-[#5C5952] whitespace-nowrap">
+              Live Pre-Loss Coercion Shield
             </p>
           </div>
         </div>
 
-        {/* Center: 4 One-Click Scenarios */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Center: Compact Segmented 4-Scenario Selector */}
+        <div
+          role="group"
+          aria-label="Call Scenarios"
+          className="inline-flex shrink-0 items-center rounded-full border border-[#D8D2C5] bg-[#FAF8F4] p-0.5"
+        >
           {SCENARIO_LIST.map((scenario) => {
             const isActive = activeScenarioId === scenario.id;
             const isSafe = scenario.id === 'benign-bank';
@@ -96,39 +111,62 @@ export function TopControlBar({
                 type="button"
                 disabled={isScenarioRunning && !isActive}
                 onClick={() => onRunScenario(scenario.id)}
-                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   isActive
-                    ? 'border-[#244F40] bg-[#244F40] text-[#FAF8F4]'
+                    ? 'bg-[#244F40] text-[#FAF8F4]'
                     : isSafe
-                      ? 'border-[#C7D8CF] bg-[#FAF8F4] text-[#244F40] hover:bg-[#EBF2EE]'
+                      ? 'text-[#244F40] hover:bg-[#EBF2EE]'
                       : isRedTeam
-                        ? 'border-[#E6C7BA] bg-[#FAF8F4] text-[#B24C2B] hover:bg-[#FDF1EB]'
-                        : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
+                        ? 'text-[#B24C2B] hover:bg-[#FDF1EB]'
+                        : 'text-[#1C1B18] hover:bg-[#E6E0D4]'
                 } disabled:cursor-not-allowed disabled:opacity-50`}
               >
-                {scenario.shortLabel}
+                {COMPACT_SCENARIO_LABELS[scenario.id]}
               </button>
             );
           })}
         </div>
 
-        {/* Right: Mic, Caller Voice, Chaos Toggle, Paste, Reset, Telemetry */}
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        {/* Right: Single-Row Input & Chaos Controls */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onToggleAudioCapture}
+            disabled={!audioCaptureSupported}
+            title="Direct Speaker-Call Audio Capture -> Gemini (works in Brave, Chrome & behind firewalls)"
+            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              isCapturingAudio
+                ? 'border-[#B24C2B] bg-[#B24C2B] text-white'
+                : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
+            } disabled:opacity-40`}
+          >
+            <Radio
+              className={`h-3 w-3 ${isCapturingAudio ? 'animate-pulse' : 'text-[#244F40]'}`}
+            />
+            <span>
+              {isCapturingAudio
+                ? isUploadingAudio
+                  ? 'Analyzing...'
+                  : 'Stop Capture'
+                : 'Speaker Capture'}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={onToggleMic}
             title={
               micSupported
-                ? 'Toggle Live Microphone (en-IN)'
+                ? 'Browser Web Speech API (en-IN)'
                 : 'Requires Chrome or Edge Web Speech API'
             }
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              isListening
+            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              isListeningMic
                 ? 'border-[#B24C2B] bg-[#B24C2B] text-white'
                 : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
             }`}
           >
-            {isListening ? (
+            {isListeningMic ? (
               <>
                 <MicOff className="h-3 w-3" />
                 <span>Stop Mic</span>
@@ -145,7 +183,7 @@ export function TopControlBar({
             type="button"
             onClick={onToggleCallerVoice}
             title="Speak scenario caller lines aloud via SpeechSynthesis"
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-medium transition-colors ${
               callerVoiceEnabled
                 ? 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
                 : 'border-[#D8D2C5] bg-[#E6E0D4]/60 text-[#5C5952]'
@@ -163,7 +201,7 @@ export function TopControlBar({
             type="button"
             onClick={onToggleOutage}
             title="Chaos toggle: simulate Gemini API outage to prove <2ms local fallback"
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-medium transition-colors ${
               simulateOutage
                 ? 'border-[#B24C2B] bg-[#FDF1DF] text-[#B24C2B]'
                 : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#244F40] hover:bg-[#EBF2EE]'
@@ -172,7 +210,7 @@ export function TopControlBar({
             {simulateOutage ? (
               <>
                 <WifiOff className="h-3 w-3" />
-                <span>API Outage</span>
+                <span>Outage</span>
               </>
             ) : (
               <>
@@ -185,7 +223,7 @@ export function TopControlBar({
           <button
             type="button"
             onClick={() => setPasteOpen((prev) => !prev)}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-medium transition-colors ${
               pasteOpen
                 ? 'border-[#1C1B18] bg-[#1C1B18] text-[#FAF8F4]'
                 : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
@@ -198,30 +236,17 @@ export function TopControlBar({
           <button
             type="button"
             onClick={onReset}
-            className="inline-flex items-center gap-1 rounded-full border border-[#D8D2C5] bg-[#FAF8F4] px-2.5 py-1 text-[11px] font-medium text-[#5C5952] transition-colors hover:bg-[#E6E0D4] hover:text-[#1C1B18]"
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#D8D2C5] bg-[#FAF8F4] px-2 py-1 text-[11px] font-medium text-[#5C5952] transition-colors hover:bg-[#E6E0D4] hover:text-[#1C1B18]"
           >
             <RotateCcw className="h-3 w-3" />
             <span>Reset</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleTelemetry}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              isTelemetryOpen
-                ? 'border-[#244F40] bg-[#EBF2EE] text-[#244F40]'
-                : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#5C5952] hover:bg-[#E6E0D4] hover:text-[#1C1B18]'
-            }`}
-          >
-            <Activity className="h-3 w-3" />
-            <span>Telemetry</span>
           </button>
         </div>
       </div>
 
       {/* Quick Paste Popover */}
       {pasteOpen && (
-        <div className="border-t border-[#D8D2C5] bg-[#FAF8F4] px-4 py-2 lg:px-6">
+        <div className="border-t border-[#D8D2C5] bg-[#FAF8F4] px-4 py-2">
           <form
             onSubmit={handlePasteSubmit}
             className="mx-auto flex max-w-[1440px] items-center gap-2"
@@ -252,9 +277,9 @@ export function TopControlBar({
         </div>
       )}
 
-      {micError && (
+      {micOrAudioError && (
         <div className="border-t border-[#E6D5C3] bg-[#FEF8EE] px-4 py-1 text-center text-xs text-[#B24C2B]">
-          {micError}
+          {micOrAudioError}
         </div>
       )}
     </header>
