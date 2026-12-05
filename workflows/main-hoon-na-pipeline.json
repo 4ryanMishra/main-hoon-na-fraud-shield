@@ -1,0 +1,151 @@
+{
+  "name": "Main Hoon Na - Stage 02 Pre-Loss Coercion Defense Pipeline",
+  "version": "2.1.0",
+  "scope": "Stage 02 (The Hook) - Pre-Loss Intervention & OS Interlocks",
+  "nodes": [
+    {
+      "id": "ingest_unified",
+      "name": "Unified Live Mic, Multimodal Audio & Call Director Ingestion",
+      "type": "trigger.multimodal",
+      "parameters": {
+        "sources": [
+          "chrome-web-speech-en-IN",
+          "mediarecorder-audio-inlineData-fallback",
+          "speech-synced-scenario-director",
+          "judge-text-input"
+        ],
+        "acousticMeter": "WebAudio-AnalyserNode",
+        "batchFlushMs": 2000,
+        "autoFlushOnStop": true
+      }
+    },
+    {
+      "id": "oracle_gemini",
+      "name": "Untrusted Perception Oracle (Google Gemini 3.5 Flash Lite)",
+      "type": "http.serverless",
+      "parameters": {
+        "endpoint": "/api/analyze",
+        "runtime": "vercel-node-esm-self-contained",
+        "model": "gemini-3.5-flash-lite",
+        "modalities": ["text", "audioBase64-stripped-mime"],
+        "promptSandboxing": "<untrusted_transcript>",
+        "validation": "zod-strict",
+        "timeoutMs": 3500
+      }
+    },
+    {
+      "id": "fallback_transducer",
+      "name": "Negation-Scoped Local Fallback Transducer",
+      "type": "compute.deterministic",
+      "parameters": {
+        "negationPreWindowChars": 70,
+        "latencyTargetMs": 2
+      }
+    },
+    {
+      "id": "layer1_dempster_shafer",
+      "name": "Layer 1: Dempster-Shafer Evidence Fusion",
+      "type": "engine.dempsterShafer",
+      "parameters": {
+        "frameOfDiscernment": ["Coercive", "Benign"],
+        "outputs": ["Bel(C)", "Pl(C)", "m(Theta)", "conflictK"]
+      }
+    },
+    {
+      "id": "layer2_cusum",
+      "name": "Layer 2: Page's One-Sided CUSUM + Hysteresis",
+      "type": "engine.cusum",
+      "parameters": {
+        "slackK": 0.18,
+        "decayLambdaPerSec": 0.008,
+        "thresholds": { "watch": 0.45, "alert": 1.05, "intervene": 1.75 }
+      }
+    },
+    {
+      "id": "layer3_ptmtl",
+      "name": "Layer 3: Past-Time Metric Temporal Logic Shield",
+      "type": "engine.ptmtlShield",
+      "parameters": {
+        "windowSeconds": 120,
+        "invariants": [
+          "INV-DIGITAL-ARREST",
+          "INV-SECRECY-ISOLATION",
+          "INV-CLONED-URGENCY",
+          "INV-CREDENTIAL-EXTRACTION"
+        ]
+      }
+    },
+    {
+      "id": "layer4_entropy",
+      "name": "Layer 4: Cialdini Shannon Entropy H(T)",
+      "type": "engine.entropy",
+      "parameters": {
+        "categories": ["AUTHORITY", "URGENCY", "ISOLATION", "FEAR", "CREDENTIAL", "DISTRESS"]
+      }
+    },
+    {
+      "id": "layer5_ledger",
+      "name": "Layer 5: Haber-Stornetta WebCrypto SHA-256 Chain",
+      "type": "engine.evidenceChain",
+      "parameters": {
+        "algorithm": "SHA-256",
+        "tamperVerification": true,
+        "signedGuardianPresence": true
+      }
+    },
+    {
+      "id": "actuate_kajal",
+      "name": "Kajal Calm Pre-Loss Actuation & OS Interlocks",
+      "type": "ui.actuation",
+      "parameters": {
+        "audioMutex": "single-channel-strict",
+        "breathingHalo": true,
+        "osInterlocks": [
+          "caller-audio-hard-muted",
+          "upi-banking-2min-cooling-off-lock",
+          "screen-share-anydesk-blocked",
+          "verified-real-aryan-voice-assurance"
+        ],
+        "voiceTiers": ["/aryan-watch.mp3", "/aryan-emergency.mp3", "indexeddb-custom-vault"],
+        "realityAnchors": "hardcoded-zero-hallucination",
+        "safeWordProtocol": "local-only-out-of-band"
+      }
+    },
+    {
+      "id": "actuate_control_plane",
+      "name": "Center 5-Layer Control Plane & Engineering Workbench",
+      "type": "ui.telemetry",
+      "parameters": {
+        "oscilloscopeWindowSec": 24,
+        "samplingIntervalMs": 500,
+        "livePtmtlBreakers": true,
+        "benchmarkCases": 12
+      }
+    },
+    {
+      "id": "actuate_aryan",
+      "name": "Aryan Witness Room (Mumma Oversight & Takeover)",
+      "type": "ui.guardian",
+      "parameters": {
+        "subjectLabel": "Mumma",
+        "privacyMode": "quiet-on-benign",
+        "takeoverControls": ["step-into-the-room", "send-safe-word", "trigger-2min-calm-pause", "record-custom-voice"]
+      }
+    }
+  ],
+  "connections": [
+    { "from": "ingest_unified", "to": "oracle_gemini", "condition": "oracle == live" },
+    { "from": "ingest_unified", "to": "fallback_transducer", "condition": "oracle == chaos_offline" },
+    { "from": "oracle_gemini", "to": "fallback_transducer", "condition": "timeout || error || invalid_zod" },
+    { "from": "oracle_gemini", "to": "layer1_dempster_shafer", "condition": "valid_signals" },
+    { "from": "fallback_transducer", "to": "layer1_dempster_shafer" },
+    { "from": "layer1_dempster_shafer", "to": "layer2_cusum" },
+    { "from": "layer2_cusum", "to": "layer3_ptmtl" },
+    { "from": "layer3_ptmtl", "to": "layer4_entropy" },
+    { "from": "layer4_entropy", "to": "layer5_ledger" },
+    { "from": "layer5_ledger", "to": "actuate_kajal" },
+    { "from": "layer5_ledger", "to": "actuate_control_plane" },
+    { "from": "layer5_ledger", "to": "actuate_aryan" },
+    { "from": "actuate_aryan", "to": "actuate_kajal", "condition": "guardian_takeover_broadcast" }
+  ]
+}
