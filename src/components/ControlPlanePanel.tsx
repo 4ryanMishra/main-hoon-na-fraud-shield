@@ -11,16 +11,30 @@ export interface TrajectoryPoint {
 
 interface ControlPlanePanelProps {
   snapshot: EngineSnapshot;
-  trajectory: TrajectoryPoint[];
   lastTranscriptText: string;
   isScenarioRunning: boolean;
+  isLiveMicActive: boolean;
   isPaused: boolean;
   stepMode: boolean;
   currentTurnIndex: number;
   totalTurns: number;
+  resetNonce: number;
   onTogglePause: () => void;
   onNextTurn: () => void;
   onToggleStepMode: () => void;
+}
+
+const SAMPLE_COUNT = 48; // 48 samples @ 500ms = last 24 seconds
+const TICK_MS = 500;
+const DECAY_LAMBDA = 0.008;
+
+interface ScopeSample {
+  cusum: number;
+  bel: number;
+}
+
+function createBaselineWindow(): ScopeSample[] {
+  return Array.from({ length: SAMPLE_COUNT }, () => ({ cusum: 0, bel: 0 }));
 }
 
 const INVARIANT_SPECS: Array<{
@@ -45,9 +59,6 @@ const INVARIANT_SPECS: Array<{
   },
 ];
 
-/**
- * Smoothly tweens displayed telemetry numbers over 650ms via requestAnimationFrame.
- */
 function useTweenedNumber(target: number, durationMs = 650): number {
   const [display, setDisplay] = useState(target);
   const currentRef = useRef(target);
@@ -66,7 +77,6 @@ function useTweenedNumber(target: number, durationMs = 650): number {
     const step = (now: number) => {
       const elapsed = now - startTime;
       const t = Math.min(1, elapsed / durationMs);
-      // Cubic ease-out
       const eased = 1 - Math.pow(1 - t, 3);
       const val = startVal + (target - startVal) * eased;
       currentRef.current = val;
@@ -83,9 +93,6 @@ function useTweenedNumber(target: number, durationMs = 650): number {
   return display;
 }
 
-/**
- * Builds a smooth cubic Bezier SVG path through plotted coordinates.
- */
 function buildSmoothBezierPath(coords: Array<{ x: number; y: number }>): string {
   if (coords.length === 0) return '';
   if (coords.length === 1) {
@@ -156,22 +163,77 @@ function getComparatorDiff(
 
 export function ControlPlanePanel({
   snapshot,
-  trajectory,
   lastTranscriptText,
   isScenarioRunning,
+  isLiveMicActive,
   isPaused,
   stepMode,
   currentTurnIndex,
   totalTurns,
+  resetNonce,
   onTogglePause,
   onNextTurn,
   onToggleStepMode,
 }: ControlPlanePanelProps) {
-  const tweenedCusum = useTweenedNumber(snapshot.cusum.score, 650);
-  const tweenedBel = useTweenedNumber(
-    snapshot.dempsterShafer.beliefCoercive,
-    650,
-  );
+  const [samples, setSamples] = useState<ScopeSample[]>(createBaselineWindow);
+  const displayedCusumRef = useRef(0);
+  const displayedBelRef = useRef(0);
+  const targetCusumRef = useRef(0);
+  const targetBelRef = useRef(0);
+  const stateRef = useRef(snapshot.state);
+
+  stateRef.current = snapshot.state;
+
+  // Sync engine targets whenever a new turn arrives
+  useEffect(() => {
+    targetCusumRef.current = snapshot.cusum.score;
+    targetBelRef.current = snapshot.dempsterShafer.beliefCoercive;
+  }, [snapshot.turnCount, snapshot.cusum.score, snapshot.dempsterShafer.beliefCoercive]);
+
+  // Reset oscilloscope to flat 0.00 baseline
+  useEffect(() => {
+    displayedCusumRef.current = 0;
+    displayedBelRef.current = 0;
+    targetCusumRef.current = 0;
+    targetBelRef.current = 0;
+    setSamples(createBaselineWindow());
+  }, [resetNonce]);
+
+  // Real-time 500ms sliding-window sampler (last 24s), frozen cleanly when paused
+  const isSamplingActive =
+    (isScenarioRunning || isLiveMicActive || snapshot.turnCount > 0) &&
+    !isPaused;
+
+  useEffect(() => {
+    if (!isSamplingActive) return;
+
+    const timer = window.setInterval(() => {
+      // Subtle realistic exponential decay micro-step between utterances when not intervened
+      if (stateRef.current !== 'INTERVENE' && targetCusumRef.current > 0) {
+        targetCusumRef.current =
+          targetCusumRef.current * Math.exp(-DECAY_LAMBDA * (TICK_MS / 1000));
+        if (targetCusumRef.current < 0.002) {
+          targetCusumRef.current = 0;
+        }
+      }
+
+      const nextCusum =
+        displayedCusumRef.current +
+        (targetCusumRef.current - displayedCusumRef.current) * 0.28;
+      const nextBel =
+        displayedBelRef.current +
+        (targetBelRef.current - displayedBelRef.current) * 0.28;
+
+      displayedCusumRef.current = nextCusum;
+      displayedBelRef.current = nextBel;
+
+      setSamples((prev) => [...prev.slice(1), { cusum: nextCusum, bel: nextBel }]);
+    }, TICK_MS);
+
+    return () => window.clearInterval(timer);
+  }, [isSamplingActive]);
+
+  const liveSample = samples[samples.length - 1] ?? { cusum: 0, bel: 0 };
   const tweenedIgn = useTweenedNumber(snapshot.dempsterShafer.mIgnorance, 650);
   const tweenedPl = useTweenedNumber(
     snapshot.dempsterShafer.plausibilityCoercive,
@@ -186,30 +248,29 @@ export function ControlPlanePanel({
   const firedSet = new Set(snapshot.firedInvariants.map((inv) => inv.id));
   const comparator = getComparatorDiff(lastTranscriptText, snapshot);
 
-  // Pure-SVG live oscilloscope anchored cleanly at Turn 0 (S_t = 0.00, Bel(C) = 0.00)
+  // Real-time 24-second scrolling oscilloscope coordinates
   const svgW = 420;
-  const svgH = 118;
+  const svgH = 122;
+  const padLeft = 14;
+  const padRight = 14;
+  const padTop = 10;
+  const padBottom = 18;
   const maxY = 2.2;
-  const anchoredPoints: TrajectoryPoint[] = [
-    { turn: 0, cusumScore: 0, beliefC: 0, plausibilityC: 1 },
-    ...trajectory.filter((pt) => pt.turn > 0),
-  ];
-  const maxTurn = Math.max(
-    4,
-    anchoredPoints[anchoredPoints.length - 1].turn,
-  );
-  const toX = (turn: number) =>
-    16 + ((svgW - 32) * turn) / Math.max(1, maxTurn);
-  const toY = (val: number) =>
-    svgH - 14 - ((svgH - 26) * Math.min(maxY, Math.max(0, val))) / maxY;
 
-  const cusumCoords = anchoredPoints.map((p) => ({
-    x: toX(p.turn),
-    y: toY(p.cusumScore),
+  const toX = (idx: number) =>
+    padLeft + ((svgW - padLeft - padRight) * idx) / (SAMPLE_COUNT - 1);
+  const toY = (val: number) =>
+    svgH -
+    padBottom -
+    ((svgH - padTop - padBottom) * Math.min(maxY, Math.max(0, val))) / maxY;
+
+  const cusumCoords = samples.map((s, idx) => ({
+    x: toX(idx),
+    y: toY(s.cusum),
   }));
-  const belCoords = anchoredPoints.map((p) => ({
-    x: toX(p.turn),
-    y: toY(p.beliefC),
+  const belCoords = samples.map((s, idx) => ({
+    x: toX(idx),
+    y: toY(s.bel),
   }));
   const cusumPath = buildSmoothBezierPath(cusumCoords);
   const belPath = buildSmoothBezierPath(belCoords);
@@ -302,42 +363,70 @@ export function ControlPlanePanel({
           </div>
         </div>
 
-        {/* Smooth SVG CUSUM & DS Oscilloscope */}
+        {/* Real-Time Scrolling 24s Time-Axis Oscilloscope */}
         <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3">
           <div className="mb-1.5 flex items-center justify-between text-[10px]">
             <span className="uppercase tracking-wider text-[#9CA3AF]">
               Page&apos;s CUSUM S_t vs h={snapshot.cusum.thresholdIntervene} &amp; DS Bel(C)
             </span>
             <span className="text-[#4E9F80]">
-              S_t={tweenedCusum.toFixed(2)} · Bel(C)={tweenedBel.toFixed(2)}
+              S_t={liveSample.cusum.toFixed(2)} · Bel(C)=
+              {liveSample.bel.toFixed(2)}
             </span>
           </div>
           <svg
             viewBox={`0 0 ${svgW} ${svgH}`}
-            className="h-[108px] w-full rounded-xl bg-[#16181A]"
-            aria-label="Live CUSUM and Dempster-Shafer Oscilloscope"
+            className="h-[112px] w-full rounded-xl bg-[#16181A]"
+            aria-label="Live Scrolling CUSUM and Dempster-Shafer Oscilloscope"
           >
+            {/* Subtle vertical time gridlines */}
+            <line
+              x1={toX(0)}
+              y1={padTop}
+              x2={toX(0)}
+              y2={svgH - padBottom}
+              stroke="#24282D"
+              strokeWidth="1"
+            />
+            <line
+              x1={toX(Math.floor(SAMPLE_COUNT / 2))}
+              y1={padTop}
+              x2={toX(Math.floor(SAMPLE_COUNT / 2))}
+              y2={svgH - padBottom}
+              stroke="#24282D"
+              strokeWidth="1"
+            />
+            <line
+              x1={toX(SAMPLE_COUNT - 1)}
+              y1={padTop}
+              x2={toX(SAMPLE_COUNT - 1)}
+              y2={svgH - padBottom}
+              stroke="#24282D"
+              strokeWidth="1"
+            />
+
             {/* Baseline S_t = 0 */}
             <line
-              x1="12"
+              x1={padLeft}
               y1={toY(0)}
-              x2={svgW - 12}
+              x2={svgW - padRight}
               y2={toY(0)}
               stroke="#2E3338"
               strokeWidth="1"
             />
+
             {/* Intervene threshold h = 1.75 */}
             <line
-              x1="12"
+              x1={padLeft}
               y1={thresholdY}
-              x2={svgW - 12}
+              x2={svgW - padRight}
               y2={thresholdY}
               stroke="#E05A47"
               strokeWidth="1.2"
               strokeDasharray="4 4"
             />
             <text
-              x={svgW - 64}
+              x={svgW - 60}
               y={thresholdY - 4}
               fill="#E05A47"
               fontSize="9"
@@ -345,7 +434,7 @@ export function ControlPlanePanel({
               h = 1.75
             </text>
 
-            {/* Smooth cubic Bezier trajectories */}
+            {/* Smooth cubic Bezier rolling trajectories */}
             {cusumPath && (
               <path
                 d={cusumPath}
@@ -353,7 +442,6 @@ export function ControlPlanePanel({
                 stroke="#4E9F80"
                 strokeWidth="2.4"
                 strokeLinecap="round"
-                className="transition-all duration-700 ease-out"
               />
             )}
             {belPath && (
@@ -363,23 +451,10 @@ export function ControlPlanePanel({
                 stroke="#D97706"
                 strokeWidth="1.8"
                 strokeLinecap="round"
-                className="transition-all duration-700 ease-out"
               />
             )}
 
-            {/* Turn dots */}
-            {cusumCoords.map((pt, idx) => (
-              <circle
-                key={`c-${idx}`}
-                cx={pt.x}
-                cy={pt.y}
-                r="2.8"
-                fill="#4E9F80"
-                className="transition-all duration-500 ease-out"
-              />
-            ))}
-
-            {/* Soft pulsing live-head dot */}
+            {/* Pulsing live-head dots at NOW */}
             {headCusum && (
               <g>
                 <circle
@@ -393,19 +468,35 @@ export function ControlPlanePanel({
                 <circle
                   cx={headCusum.x}
                   cy={headCusum.y}
-                  r="3.6"
+                  r="3.4"
                   fill="#A7DFC5"
                 />
               </g>
             )}
-            {headBel && anchoredPoints.length > 1 && (
-              <circle
-                cx={headBel.x}
-                cy={headBel.y}
-                r="3"
-                fill="#FBBF24"
-              />
+            {headBel && (
+              <circle cx={headBel.x} cy={headBel.y} r="2.8" fill="#FBBF24" />
             )}
+
+            {/* Time-axis labels */}
+            <text x={padLeft} y={svgH - 4} fill="#6B7280" fontSize="9">
+              -24s
+            </text>
+            <text
+              x={svgW / 2 - 10}
+              y={svgH - 4}
+              fill="#6B7280"
+              fontSize="9"
+            >
+              -12s
+            </text>
+            <text
+              x={svgW - padRight - 22}
+              y={svgH - 4}
+              fill="#9CA3AF"
+              fontSize="9"
+            >
+              NOW
+            </text>
           </svg>
         </div>
 
@@ -438,7 +529,7 @@ export function ControlPlanePanel({
             />
           </div>
           <div className="flex justify-between text-[10px] text-[#9CA3AF]">
-            <span>Bel(C): {tweenedBel.toFixed(2)}</span>
+            <span>Bel(C): {liveSample.bel.toFixed(2)}</span>
             <span>m(Θ): {tweenedIgn.toFixed(2)}</span>
             <span>Pl(C): {tweenedPl.toFixed(2)}</span>
           </div>

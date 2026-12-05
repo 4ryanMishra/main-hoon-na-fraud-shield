@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AryanWitnessView } from './components/AryanWitnessView';
-import {
-  ControlPlanePanel,
-  type TrajectoryPoint,
-} from './components/ControlPlanePanel';
+import { ControlPlanePanel } from './components/ControlPlanePanel';
 import { EngineeringWorkbench } from './components/EngineeringWorkbench';
 import {
   KajalPhoneView,
@@ -85,7 +82,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<EngineSnapshot>(() =>
     engineRef.current.getSnapshot(),
   );
-  const [trajectory, setTrajectory] = useState<TrajectoryPoint[]>([]);
+  const [resetNonce, setResetNonce] = useState(0);
   const [transcriptLines, setTranscriptLines] = useState<TranscriptLineItem[]>(
     [],
   );
@@ -230,10 +227,6 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [calmPauseRemainingSec]);
 
-  /**
-   * Strict Audio Mutex: playing Aryan's voice immediately cancels caller SpeechSynthesis
-   * and pauses or halts the scenario runner so two voices NEVER collide.
-   */
   const triggerVoicePlayback = useCallback(
     async (tier: VoiceTier) => {
       cancelCallerSpeech();
@@ -243,7 +236,6 @@ export function App() {
         setIsScenarioRunning(false);
         releaseWaiters();
       } else {
-        // On WATCH / ALERT tap-to-play, pause the active scenario runner
         isPausedRef.current = true;
         setIsPaused(true);
       }
@@ -267,7 +259,6 @@ export function App() {
     [releaseWaiters],
   );
 
-  // Only INTERVENE auto-plays Aryan's voice; WATCH/ALERT is tap-to-play to prevent collision.
   useEffect(() => {
     const prevState = prevStateRef.current;
     prevStateRef.current = snapshot.state;
@@ -312,15 +303,6 @@ export function App() {
       setSnapshot(nextSnapshot);
       setTamperedChain(null);
       setChainVerification(null);
-      setTrajectory((prev) => [
-        ...prev,
-        {
-          turn: nextSnapshot.turnCount,
-          cusumScore: nextSnapshot.cusum.score,
-          beliefC: nextSnapshot.dempsterShafer.beliefCoercive,
-          plausibilityC: nextSnapshot.dempsterShafer.plausibilityCoercive,
-        },
-      ]);
       return nextSnapshot;
     },
     [],
@@ -387,6 +369,7 @@ export function App() {
   const {
     isCapturing: isAudioFallbackActive,
     isUploading: isUploadingAudio,
+    isProcessingFinal: isProcessingFinalAudio,
     countdownSec: audioCountdownSec,
     error: audioCaptureError,
     startCapture: startDirectAudioCapture,
@@ -410,6 +393,7 @@ export function App() {
   const {
     supported: webSpeechSupported,
     isListening: isWebSpeechActive,
+    isProcessingFinal: isProcessingFinalSpeech,
     interimText,
     error: micError,
     startListening: startWebSpeechMic,
@@ -421,19 +405,28 @@ export function App() {
     onFallbackToAudioCapture: handleFallbackToAudioCapture,
   });
 
-  const stopAllLiveMic = useCallback(() => {
-    setIsLiveMicActive(false);
-    stopWebSpeechMic();
-    stopDirectAudioCapture();
-    stopMeter();
-    micStreamRef.current = null;
-  }, [stopDirectAudioCapture, stopMeter, stopWebSpeechMic]);
+  /**
+   * Stops Live Call Mic cleanly, awaiting final transcript/audio flush through
+   * /api/analyze -> 5-layer engine before releasing MediaStream tracks.
+   */
+  const handleStopLiveMic = useCallback(
+    async (flushRemaining = true) => {
+      setIsLiveMicActive(false);
+      await Promise.all([
+        stopWebSpeechMic(flushRemaining),
+        stopDirectAudioCapture(flushRemaining),
+      ]);
+      stopMeter();
+      micStreamRef.current = null;
+    },
+    [stopDirectAudioCapture, stopMeter, stopWebSpeechMic],
+  );
 
   function resetAllState(sessionLabel = 'live-session') {
     scenarioRunIdRef.current += 1;
     cancelCallerSpeech();
     releaseWaiters();
-    stopAllLiveMic();
+    void handleStopLiveMic(false);
     stopGuardianVoice(audioRef.current);
     isPausedRef.current = false;
     setIsPaused(false);
@@ -455,7 +448,7 @@ export function App() {
     setCallEndedByUser(false);
     setTamperedChain(null);
     setChainVerification(null);
-    setTrajectory([]);
+    setResetNonce((n) => n + 1);
     prevStateRef.current = 'CALM';
     setSnapshot(engineRef.current.reset(sessionLabel));
     channelRef.current?.postMessage({ type: 'RESET' } satisfies SyncMessage);
@@ -487,7 +480,6 @@ export function App() {
       const turn = scenario.turns[i];
       setCurrentTurnIndex(i + 1);
 
-      // Strict Audio Mutex: stop Aryan's voice before starting synthetic caller speech
       if (callerVoiceEnabledRef.current) {
         stopGuardianVoice(audioRef.current);
         setIsVoicePlaying(false);
@@ -525,11 +517,10 @@ export function App() {
     unlockAudio(audioRef.current);
 
     if (isLiveMicActive) {
-      stopAllLiveMic();
+      await handleStopLiveMic(true);
       return;
     }
 
-    // Halt any running scenario/caller speech before starting Live Call Mic
     scenarioRunIdRef.current += 1;
     setIsScenarioRunning(false);
     cancelCallerSpeech();
@@ -661,7 +652,7 @@ export function App() {
   function handleHangUpAndCallAryan() {
     cancelCallerSpeech();
     releaseWaiters();
-    stopAllLiveMic();
+    void handleStopLiveMic(false);
     setCallEndedByUser(true);
     setCallActive(false);
     scenarioRunIdRef.current += 1;
@@ -726,6 +717,8 @@ export function App() {
 
   const safeWordActive = snapshot.safeWordActivated || manualSafeWordSent;
   const combinedMicError = audioCaptureError || micError || meterError;
+  const isAnalyzingSpeech =
+    isProcessingFinalSpeech || isProcessingFinalAudio || isUploadingAudio;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F2EFE9] text-[#1C1B18]">
@@ -749,7 +742,7 @@ export function App() {
         simulateOutage={simulateOutage}
         onRunScenario={(id) => void handleRunScenario(id)}
         onToggleLiveCallMic={() => void handleToggleLiveCallMic()}
-        onAnalyzeMicNow={forceFlushWebSpeech}
+        onAnalyzeMicNow={() => void forceFlushWebSpeech()}
         onToggleCallerVoice={handleToggleCallerVoice}
         onToggleOutage={() => setSimulateOutage((prev) => !prev)}
         onSubmitCustomText={handleSubmitCustomText}
@@ -766,6 +759,7 @@ export function App() {
             isLiveMicActive={isLiveMicActive}
             isAudioFallbackActive={isAudioFallbackActive}
             isUploadingAudio={isUploadingAudio}
+            isAnalyzingSpeech={isAnalyzingSpeech}
             audioCountdownSec={audioCountdownSec}
             acousticLevel={acousticLevel}
             micOrAudioError={combinedMicError}
@@ -789,13 +783,14 @@ export function App() {
 
           <ControlPlanePanel
             snapshot={snapshot}
-            trajectory={trajectory}
             lastTranscriptText={lastTranscriptText}
             isScenarioRunning={isScenarioRunning}
+            isLiveMicActive={isLiveMicActive}
             isPaused={isPaused}
             stepMode={stepMode}
             currentTurnIndex={currentTurnIndex}
             totalTurns={totalTurns}
+            resetNonce={resetNonce}
             onTogglePause={handleTogglePause}
             onNextTurn={handleNextTurn}
             onToggleStepMode={handleToggleStepMode}
@@ -817,7 +812,7 @@ export function App() {
             }
             onSaveSafeWord={handleSaveSafeWord}
             onChangeCustomPresenceMessage={setCustomPresenceMessage}
-            onPauseLiveMic={stopAllLiveMic}
+            onPauseLiveMic={() => void handleStopLiveMic(false)}
             onSaveCustomVoice={handleSaveCustomVoice}
             onTestPlayCustomVoice={() =>
               void testPlayCustomVoice(audioRef.current)

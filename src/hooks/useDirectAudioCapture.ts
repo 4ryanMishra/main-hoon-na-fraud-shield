@@ -13,10 +13,11 @@ export interface UseDirectAudioCaptureResult {
   supported: boolean;
   isCapturing: boolean;
   isUploading: boolean;
+  isProcessingFinal: boolean;
   countdownSec: number;
   error: string | null;
   startCapture: (existingStream?: MediaStream | null) => Promise<void>;
-  stopCapture: () => void;
+  stopCapture: (flushFinal?: boolean) => Promise<void>;
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -55,7 +56,7 @@ function selectBestAudioMimeType(): string {
 
 /**
  * Automatic fallback Speaker-Call Audio Capture (5s MediaRecorder chunks -> Gemini).
- * Strips codec parameters from audioMimeType and reports fallbackReason visibly on errors.
+ * On stop(), preserves and uploads the active recording chunk before releasing MediaStream tracks.
  */
 export function useDirectAudioCapture({
   chunkDurationMs = 5000,
@@ -63,17 +64,20 @@ export function useDirectAudioCapture({
 }: UseDirectAudioCaptureOptions): UseDirectAudioCaptureResult {
   const [isCapturing, setIsCapturing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [isProcessingFinal, setIsProcessingFinal] = useState(false);
   const [countdownSec, setCountdownSec] = useState(
     Math.round(chunkDurationMs / 1000),
   );
   const [error, setError] = useState<string | null>(null);
 
   const isCapturingRef = useRef(false);
+  const flushFinalRef = useRef(true);
   const streamRef = useRef<MediaStream | null>(null);
   const ownsStreamRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunkTimerRef = useRef<number | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
+  const stopDoneResolveRef = useRef<(() => void) | null>(null);
   const onAnalyzedRef = useRef(onAudioAnalyzed);
 
   onAnalyzedRef.current = onAudioAnalyzed;
@@ -168,16 +172,31 @@ export function useDirectAudioCapture({
       if (ev.data.size > 0) chunks.push(ev.data);
     };
 
-    recorder.onstop = () => {
+    recorder.onstop = async () => {
       const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
       const blob = new Blob(chunks, { type: resolvedMime });
-      void uploadBlob(blob, resolvedMime);
 
       if (isCapturingRef.current && streamRef.current) {
+        void uploadBlob(blob, resolvedMime);
         recordNextSegment();
-      } else {
+        return;
+      }
+
+      // Stopping: flush the final chunk cleanly before releasing tracks
+      try {
+        if (flushFinalRef.current && blob.size >= 400) {
+          setIsProcessingFinal(true);
+          await uploadBlob(blob, resolvedMime);
+        }
+      } finally {
+        setIsProcessingFinal(false);
         clearTimers();
         stopAllTracks();
+        if (stopDoneResolveRef.current) {
+          const resolve = stopDoneResolveRef.current;
+          stopDoneResolveRef.current = null;
+          resolve();
+        }
       }
     };
 
@@ -191,22 +210,34 @@ export function useDirectAudioCapture({
     }, chunkDurationMs);
   }, [chunkDurationMs, clearTimers, stopAllTracks, uploadBlob]);
 
-  const stopCapture = useCallback(() => {
-    isCapturingRef.current = false;
-    setIsCapturing(false);
-    clearTimers();
+  const stopCapture = useCallback(
+    (flushFinal = true): Promise<void> => {
+      flushFinalRef.current = flushFinal;
+      isCapturingRef.current = false;
+      setIsCapturing(false);
+      clearTimers();
 
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      try {
-        recorderRef.current.stop();
-      } catch {
-        stopAllTracks();
+      const activeRecorder = recorderRef.current;
+      recorderRef.current = null;
+
+      if (activeRecorder && activeRecorder.state !== 'inactive') {
+        return new Promise<void>((resolve) => {
+          stopDoneResolveRef.current = resolve;
+          try {
+            activeRecorder.stop();
+          } catch {
+            stopAllTracks();
+            stopDoneResolveRef.current = null;
+            resolve();
+          }
+        });
       }
-    } else {
+
       stopAllTracks();
-    }
-    recorderRef.current = null;
-  }, [clearTimers, stopAllTracks]);
+      return Promise.resolve();
+    },
+    [clearTimers, stopAllTracks],
+  );
 
   const startCapture = useCallback(
     async (existingStream?: MediaStream | null) => {
@@ -217,6 +248,7 @@ export function useDirectAudioCapture({
       if (isCapturingRef.current) return;
 
       setError(null);
+      flushFinalRef.current = true;
       try {
         if (existingStream) {
           streamRef.current = existingStream;
@@ -242,6 +274,7 @@ export function useDirectAudioCapture({
   useEffect(() => {
     return () => {
       isCapturingRef.current = false;
+      flushFinalRef.current = false;
       clearTimers();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         try {
@@ -258,6 +291,7 @@ export function useDirectAudioCapture({
     supported,
     isCapturing,
     isUploading,
+    isProcessingFinal,
     countdownSec,
     error,
     startCapture,

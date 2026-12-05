@@ -34,6 +34,7 @@ interface KajalPhoneViewProps {
   isLiveMicActive: boolean;
   isAudioFallbackActive: boolean;
   isUploadingAudio: boolean;
+  isAnalyzingSpeech: boolean;
   audioCountdownSec: number;
   acousticLevel: number;
   micOrAudioError: string | null;
@@ -171,6 +172,7 @@ export function KajalPhoneView({
   isLiveMicActive,
   isAudioFallbackActive,
   isUploadingAudio,
+  isAnalyzingSpeech,
   audioCountdownSec,
   acousticLevel,
   micOrAudioError,
@@ -284,6 +286,13 @@ export function KajalPhoneView({
                   {micOrAudioError}
                 </p>
               )}
+            </div>
+          )}
+
+          {isAnalyzingSpeech && !isLiveMicActive && (
+            <div className="flex items-center justify-between rounded-2xl border border-[#CFE0D7] bg-[#EBF2EE] px-3 py-2 text-[11px] font-medium text-[#244F40]">
+              <span>Analyzing captured speech...</span>
+              <span className="font-mono text-[10px] uppercase">Checking</span>
             </div>
           )}
 

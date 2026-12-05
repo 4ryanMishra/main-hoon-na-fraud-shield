@@ -56,11 +56,12 @@ export interface UseSpeechStreamOptions {
 export interface UseSpeechStreamResult {
   supported: boolean;
   isListening: boolean;
+  isProcessingFinal: boolean;
   interimText: string;
   error: string | null;
   startListening: () => void;
-  stopListening: () => void;
-  forceFlush: () => void;
+  stopListening: (flushRemaining?: boolean) => Promise<void>;
+  forceFlush: () => Promise<void>;
 }
 
 export function useSpeechStream({
@@ -69,6 +70,7 @@ export function useSpeechStream({
   flushIntervalMs = 2000,
 }: UseSpeechStreamOptions): UseSpeechStreamResult {
   const [isListening, setIsListening] = useState(false);
+  const [isProcessingFinal, setIsProcessingFinal] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [error, setError] = useState<string | null>(null);
 
@@ -87,23 +89,23 @@ export function useSpeechStream({
 
   const supported = getSpeechRecognitionConstructor() !== null;
 
-  const flushBuffer = useCallback((includeInterim = false) => {
-    let chunk = pendingBufferRef.current.trim();
+  const flushBuffer = useCallback(async (includeInterim = false) => {
+    const finalPart = pendingBufferRef.current.trim();
     pendingBufferRef.current = '';
 
-    if (includeInterim && interimTextRef.current.trim()) {
-      chunk = chunk
-        ? `${chunk} ${interimTextRef.current.trim()}`
-        : interimTextRef.current.trim();
+    const interimPart = includeInterim ? interimTextRef.current.trim() : '';
+    if (includeInterim) {
       interimTextRef.current = '';
       setInterimText('');
     }
 
-    if (!chunk || chunk === lastFlushedRef.current) {
+    const combined = [finalPart, interimPart].filter(Boolean).join(' ').trim();
+    if (!combined || combined === lastFlushedRef.current) {
       return;
     }
-    lastFlushedRef.current = chunk;
-    void onFinalChunkRef.current(chunk);
+
+    lastFlushedRef.current = combined;
+    await onFinalChunkRef.current(combined);
   }, []);
 
   const clearTimers = useCallback(() => {
@@ -118,17 +120,15 @@ export function useSpeechStream({
   }, []);
 
   const stopListening = useCallback(
-    (flushRemaining = true) => {
+    async (flushRemaining = true) => {
       isListeningRef.current = false;
       setIsListening(false);
       clearTimers();
-      if (flushRemaining) {
-        flushBuffer(false);
-      } else {
-        pendingBufferRef.current = '';
-      }
-      interimTextRef.current = '';
-      setInterimText('');
+
+      // Snapshot un-flushed finalized + interim speech BEFORE clearing state
+      const remainingFinal = pendingBufferRef.current.trim();
+      const remainingInterim = interimTextRef.current.trim();
+
       if (recognitionRef.current) {
         try {
           recognitionRef.current.onend = null;
@@ -138,6 +138,19 @@ export function useSpeechStream({
         }
         recognitionRef.current = null;
       }
+
+      if (flushRemaining && (remainingFinal || remainingInterim)) {
+        setIsProcessingFinal(true);
+        try {
+          await flushBuffer(true);
+        } finally {
+          setIsProcessingFinal(false);
+        }
+      } else {
+        pendingBufferRef.current = '';
+        interimTextRef.current = '';
+        setInterimText('');
+      }
     },
     [clearTimers, flushBuffer],
   );
@@ -145,7 +158,7 @@ export function useSpeechStream({
   const startRecognitionInstance = useCallback(() => {
     const RecognitionCtor = getSpeechRecognitionConstructor();
     if (!RecognitionCtor) {
-      stopListening(false);
+      void stopListening(false);
       onFallbackRef.current?.('speech_api_unsupported');
       return;
     }
@@ -176,26 +189,27 @@ export function useSpeechStream({
       interimTextRef.current = interim;
       setInterimText(interim);
 
+      // Immediately flush any finalized segment without waiting for a long timer
       if (finalizedNow) {
         pendingBufferRef.current = pendingBufferRef.current
           ? `${pendingBufferRef.current} ${finalizedNow}`
           : finalizedNow;
-        flushBuffer(false);
+        void flushBuffer(false);
       }
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
       if (event.error === 'not-allowed') {
         setError('Microphone permission denied. Please allow mic access.');
-        stopListening(false);
+        void stopListening(false);
       } else if (event.error === 'audio-capture') {
         setError('No microphone detected on this device.');
-        stopListening(false);
+        void stopListening(false);
       } else if (
         event.error === 'network' ||
         event.error === 'service-not-allowed'
       ) {
-        stopListening(false);
+        void stopListening(false);
         onFallbackRef.current?.(`speech_api_${event.error}`);
       }
     };
@@ -233,14 +247,19 @@ export function useSpeechStream({
     setIsListening(true);
 
     flushTimerRef.current = window.setInterval(() => {
-      flushBuffer(false);
+      void flushBuffer(false);
     }, flushIntervalMs);
 
     startRecognitionInstance();
   }, [flushBuffer, flushIntervalMs, startRecognitionInstance, supported]);
 
-  const forceFlush = useCallback(() => {
-    flushBuffer(true);
+  const forceFlush = useCallback(async () => {
+    setIsProcessingFinal(true);
+    try {
+      await flushBuffer(true);
+    } finally {
+      setIsProcessingFinal(false);
+    }
   }, [flushBuffer]);
 
   useEffect(() => {
@@ -261,10 +280,11 @@ export function useSpeechStream({
   return {
     supported,
     isListening,
+    isProcessingFinal,
     interimText,
     error,
     startListening,
-    stopListening: () => stopListening(true),
+    stopListening,
     forceFlush,
   };
 }
