@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Pause, Play, SkipForward, StepForward } from 'lucide-react';
 import type { EngineSnapshot, InvariantId } from '../engine/types';
 
@@ -43,6 +44,63 @@ const INVARIANT_SPECS: Array<{
     formula: 'CREDENTIAL_ASK ∨ REMOTE_ACCESS',
   },
 ];
+
+/**
+ * Smoothly tweens displayed telemetry numbers over 650ms via requestAnimationFrame.
+ */
+function useTweenedNumber(target: number, durationMs = 650): number {
+  const [display, setDisplay] = useState(target);
+  const currentRef = useRef(target);
+
+  useEffect(() => {
+    const startVal = currentRef.current;
+    if (Math.abs(target - startVal) < 0.0005) {
+      currentRef.current = target;
+      setDisplay(target);
+      return;
+    }
+
+    let rafId = 0;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const t = Math.min(1, elapsed / durationMs);
+      // Cubic ease-out
+      const eased = 1 - Math.pow(1 - t, 3);
+      const val = startVal + (target - startVal) * eased;
+      currentRef.current = val;
+      setDisplay(val);
+      if (t < 1) {
+        rafId = window.requestAnimationFrame(step);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [target, durationMs]);
+
+  return display;
+}
+
+/**
+ * Builds a smooth cubic Bezier SVG path through plotted coordinates.
+ */
+function buildSmoothBezierPath(coords: Array<{ x: number; y: number }>): string {
+  if (coords.length === 0) return '';
+  if (coords.length === 1) {
+    return `M ${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  }
+
+  let d = `M ${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  for (let i = 1; i < coords.length; i += 1) {
+    const prev = coords[i - 1];
+    const curr = coords[i];
+    const midX = (prev.x + curr.x) / 2;
+    d += ` C ${midX.toFixed(1)},${prev.y.toFixed(1)} ${midX.toFixed(1)},${curr.y.toFixed(1)} ${curr.x.toFixed(1)},${curr.y.toFixed(1)}`;
+  }
+  return d;
+}
 
 function getComparatorDiff(
   text: string,
@@ -109,6 +167,18 @@ export function ControlPlanePanel({
   onNextTurn,
   onToggleStepMode,
 }: ControlPlanePanelProps) {
+  const tweenedCusum = useTweenedNumber(snapshot.cusum.score, 650);
+  const tweenedBel = useTweenedNumber(
+    snapshot.dempsterShafer.beliefCoercive,
+    650,
+  );
+  const tweenedIgn = useTweenedNumber(snapshot.dempsterShafer.mIgnorance, 650);
+  const tweenedPl = useTweenedNumber(
+    snapshot.dempsterShafer.plausibilityCoercive,
+    650,
+  );
+  const tweenedEntropy = useTweenedNumber(snapshot.entropy.shannonBits, 650);
+
   const belPct = Math.round(snapshot.dempsterShafer.mCoercive * 100);
   const benignPct = Math.round(snapshot.dempsterShafer.mBenign * 100);
   const ignPct = Math.max(0, 100 - belPct - benignPct);
@@ -116,26 +186,35 @@ export function ControlPlanePanel({
   const firedSet = new Set(snapshot.firedInvariants.map((inv) => inv.id));
   const comparator = getComparatorDiff(lastTranscriptText, snapshot);
 
-  // Pure-SVG live oscilloscope dimensions
+  // Pure-SVG live oscilloscope anchored cleanly at Turn 0 (S_t = 0.00, Bel(C) = 0.00)
   const svgW = 420;
-  const svgH = 116;
+  const svgH = 118;
   const maxY = 2.2;
-  const points =
-    trajectory.length > 0
-      ? trajectory
-      : [{ turn: 0, cusumScore: 0, beliefC: 0, plausibilityC: 1 }];
-  const maxTurn = Math.max(4, points[points.length - 1].turn);
+  const anchoredPoints: TrajectoryPoint[] = [
+    { turn: 0, cusumScore: 0, beliefC: 0, plausibilityC: 1 },
+    ...trajectory.filter((pt) => pt.turn > 0),
+  ];
+  const maxTurn = Math.max(
+    4,
+    anchoredPoints[anchoredPoints.length - 1].turn,
+  );
   const toX = (turn: number) =>
     16 + ((svgW - 32) * turn) / Math.max(1, maxTurn);
   const toY = (val: number) =>
     svgH - 14 - ((svgH - 26) * Math.min(maxY, Math.max(0, val))) / maxY;
 
-  const cusumPolyline = points
-    .map((p) => `${toX(p.turn).toFixed(1)},${toY(p.cusumScore).toFixed(1)}`)
-    .join(' ');
-  const belPolyline = points
-    .map((p) => `${toX(p.turn).toFixed(1)},${toY(p.beliefC).toFixed(1)}`)
-    .join(' ');
+  const cusumCoords = anchoredPoints.map((p) => ({
+    x: toX(p.turn),
+    y: toY(p.cusumScore),
+  }));
+  const belCoords = anchoredPoints.map((p) => ({
+    x: toX(p.turn),
+    y: toY(p.beliefC),
+  }));
+  const cusumPath = buildSmoothBezierPath(cusumCoords);
+  const belPath = buildSmoothBezierPath(belCoords);
+  const headCusum = cusumCoords[cusumCoords.length - 1];
+  const headBel = belCoords[belCoords.length - 1];
   const thresholdY = toY(snapshot.cusum.thresholdIntervene);
 
   return (
@@ -152,7 +231,7 @@ export function ControlPlanePanel({
             </p>
             <div className="mt-1 flex items-center gap-2">
               <span
-                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold transition-colors duration-300 ${
                   snapshot.state === 'INTERVENE'
                     ? 'bg-[#E05A47] text-white'
                     : snapshot.state === 'WATCH' || snapshot.state === 'ALERT'
@@ -223,23 +302,22 @@ export function ControlPlanePanel({
           </div>
         </div>
 
-        {/* Live SVG CUSUM & DS Oscilloscope */}
+        {/* Smooth SVG CUSUM & DS Oscilloscope */}
         <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3">
           <div className="mb-1.5 flex items-center justify-between text-[10px]">
             <span className="uppercase tracking-wider text-[#9CA3AF]">
               Page&apos;s CUSUM S_t vs h={snapshot.cusum.thresholdIntervene} &amp; DS Bel(C)
             </span>
             <span className="text-[#4E9F80]">
-              S_t={snapshot.cusum.score.toFixed(2)} · Bel(C)=
-              {snapshot.dempsterShafer.beliefCoercive.toFixed(2)}
+              S_t={tweenedCusum.toFixed(2)} · Bel(C)={tweenedBel.toFixed(2)}
             </span>
           </div>
           <svg
             viewBox={`0 0 ${svgW} ${svgH}`}
-            className="h-[104px] w-full rounded-xl bg-[#16181A]"
+            className="h-[108px] w-full rounded-xl bg-[#16181A]"
             aria-label="Live CUSUM and Dempster-Shafer Oscilloscope"
           >
-            {/* Grid baseline */}
+            {/* Baseline S_t = 0 */}
             <line
               x1="12"
               y1={toY(0)}
@@ -267,36 +345,71 @@ export function ControlPlanePanel({
               h = 1.75
             </text>
 
-            {/* CUSUM S_t trajectory */}
-            {points.length > 0 && (
-              <>
-                <polyline
-                  fill="none"
-                  stroke="#4E9F80"
-                  strokeWidth="2.4"
-                  points={cusumPolyline}
+            {/* Smooth cubic Bezier trajectories */}
+            {cusumPath && (
+              <path
+                d={cusumPath}
+                fill="none"
+                stroke="#4E9F80"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                className="transition-all duration-700 ease-out"
+              />
+            )}
+            {belPath && (
+              <path
+                d={belPath}
+                fill="none"
+                stroke="#D97706"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                className="transition-all duration-700 ease-out"
+              />
+            )}
+
+            {/* Turn dots */}
+            {cusumCoords.map((pt, idx) => (
+              <circle
+                key={`c-${idx}`}
+                cx={pt.x}
+                cy={pt.y}
+                r="2.8"
+                fill="#4E9F80"
+                className="transition-all duration-500 ease-out"
+              />
+            ))}
+
+            {/* Soft pulsing live-head dot */}
+            {headCusum && (
+              <g>
+                <circle
+                  cx={headCusum.x}
+                  cy={headCusum.y}
+                  r="6"
+                  fill="#4E9F80"
+                  opacity="0.28"
+                  className="animate-pulse"
                 />
-                <polyline
-                  fill="none"
-                  stroke="#D97706"
-                  strokeWidth="1.8"
-                  points={belPolyline}
+                <circle
+                  cx={headCusum.x}
+                  cy={headCusum.y}
+                  r="3.6"
+                  fill="#A7DFC5"
                 />
-                {points.map((pt) => (
-                  <circle
-                    key={pt.turn}
-                    cx={toX(pt.turn)}
-                    cy={toY(pt.cusumScore)}
-                    r="3.2"
-                    fill="#4E9F80"
-                  />
-                ))}
-              </>
+              </g>
+            )}
+            {headBel && anchoredPoints.length > 1 && (
+              <circle
+                cx={headBel.x}
+                cy={headBel.y}
+                r="3"
+                fill="#FBBF24"
+              />
             )}
           </svg>
         </div>
 
-        {/* Dempster-Shafer Mass Allocation + Entropy */}
+        {/* Dempster-Shafer Mass Allocation + Smooth Gliding Bar + Entropy */}
         <div className="rounded-2xl border border-[#2E3338] bg-[#202326] p-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
             <span className="uppercase tracking-wider text-[#9CA3AF]">
@@ -304,30 +417,30 @@ export function ControlPlanePanel({
             </span>
             <span className="text-[#F3F4F6]">
               K={snapshot.dempsterShafer.conflictK.toFixed(3)} · H(T)=
-              {snapshot.entropy.shannonBits.toFixed(2)} bits
+              {tweenedEntropy.toFixed(2)} bits
             </span>
           </div>
           <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#16181A]">
             <div
-              className="bg-[#E05A47] transition-all duration-300"
+              className="bg-[#E05A47] transition-all duration-700 ease-out"
               style={{ width: `${belPct}%` }}
               title={`Bel(C): ${belPct}%`}
             />
             <div
-              className="bg-[#4B5563] transition-all duration-300"
+              className="bg-[#4B5563] transition-all duration-700 ease-out"
               style={{ width: `${ignPct}%` }}
               title={`Ignorance m(Θ): ${ignPct}%`}
             />
             <div
-              className="bg-[#4E9F80] transition-all duration-300"
+              className="bg-[#4E9F80] transition-all duration-700 ease-out"
               style={{ width: `${benignPct}%` }}
               title={`Benign m(B): ${benignPct}%`}
             />
           </div>
           <div className="flex justify-between text-[10px] text-[#9CA3AF]">
-            <span>Bel(C): {snapshot.dempsterShafer.beliefCoercive.toFixed(2)}</span>
-            <span>m(Θ): {snapshot.dempsterShafer.mIgnorance.toFixed(2)}</span>
-            <span>Pl(C): {snapshot.dempsterShafer.plausibilityCoercive.toFixed(2)}</span>
+            <span>Bel(C): {tweenedBel.toFixed(2)}</span>
+            <span>m(Θ): {tweenedIgn.toFixed(2)}</span>
+            <span>Pl(C): {tweenedPl.toFixed(2)}</span>
           </div>
         </div>
 
@@ -342,7 +455,7 @@ export function ControlPlanePanel({
               return (
                 <div
                   key={spec.id}
-                  className={`rounded-xl border px-2.5 py-2 transition-colors ${
+                  className={`rounded-xl border px-2.5 py-2 transition-colors duration-300 ${
                     tripped
                       ? 'border-[#E05A47]/80 bg-[#E05A47]/15'
                       : 'border-[#2E3338] bg-[#16181A]'
@@ -353,7 +466,7 @@ export function ControlPlanePanel({
                       {spec.id}
                     </span>
                     <span
-                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold transition-colors ${
                         tripped
                           ? 'bg-[#E05A47] text-white'
                           : 'bg-[#202326] text-[#4E9F80]'

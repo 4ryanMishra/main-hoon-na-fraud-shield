@@ -175,6 +175,16 @@ async function resolveDefaultUrlForTier(tier: VoiceTier): Promise<string | null>
   return null;
 }
 
+export function stopGuardianVoice(audioEl: HTMLAudioElement | null): void {
+  if (!audioEl) return;
+  try {
+    audioEl.pause();
+    audioEl.currentTime = 0;
+  } catch {
+    // Ignore pause errors
+  }
+}
+
 export async function playGuardianVoice(
   audioEl: HTMLAudioElement | null,
   tier: VoiceTier = 'intervene',

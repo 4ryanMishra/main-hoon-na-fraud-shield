@@ -3,8 +3,8 @@ import {
   FileText,
   Mic,
   MicOff,
-  Radio,
   RotateCcw,
+  Send,
   ShieldCheck,
   Volume2,
   VolumeX,
@@ -17,17 +17,17 @@ import { SCENARIO_LIST, type ScenarioId } from '../data/scenarios';
 interface TopControlBarProps {
   activeScenarioId: ScenarioId | null;
   isScenarioRunning: boolean;
-  isListeningMic: boolean;
-  micSupported: boolean;
-  isCapturingAudio: boolean;
+  isLiveMicActive: boolean;
+  isWebSpeechActive: boolean;
+  isAudioFallbackActive: boolean;
   isUploadingAudio: boolean;
-  audioCaptureSupported: boolean;
+  audioCountdownSec: number;
   micOrAudioError: string | null;
   callerVoiceEnabled: boolean;
   simulateOutage: boolean;
   onRunScenario: (id: ScenarioId) => void;
-  onToggleAudioCapture: () => void;
-  onToggleMic: () => void;
+  onToggleLiveCallMic: () => void;
+  onAnalyzeMicNow: () => void;
   onToggleCallerVoice: () => void;
   onToggleOutage: () => void;
   onSubmitCustomText: (text: string) => void;
@@ -44,17 +44,17 @@ const COMPACT_SCENARIO_LABELS: Record<ScenarioId, string> = {
 export function TopControlBar({
   activeScenarioId,
   isScenarioRunning,
-  isListeningMic,
-  micSupported,
-  isCapturingAudio,
+  isLiveMicActive,
+  isWebSpeechActive,
+  isAudioFallbackActive,
   isUploadingAudio,
-  audioCaptureSupported,
+  audioCountdownSec,
   micOrAudioError,
   callerVoiceEnabled,
   simulateOutage,
   onRunScenario,
-  onToggleAudioCapture,
-  onToggleMic,
+  onToggleLiveCallMic,
+  onAnalyzeMicNow,
   onToggleCallerVoice,
   onToggleOutage,
   onSubmitCustomText,
@@ -127,57 +127,47 @@ export function TopControlBar({
           })}
         </div>
 
-        {/* Right: Single-Row Input & Chaos Controls */}
+        {/* Right: Unified Live Call Mic + Analyze Now + Caller/Oracle/Paste/Reset */}
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={onToggleAudioCapture}
-            disabled={!audioCaptureSupported}
-            title="Direct Speaker-Call Audio Capture -> Gemini (works in Brave, Chrome & behind firewalls)"
-            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              isCapturingAudio
-                ? 'border-[#B24C2B] bg-[#B24C2B] text-white'
-                : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
-            } disabled:opacity-40`}
-          >
-            <Radio
-              className={`h-3 w-3 ${isCapturingAudio ? 'animate-pulse' : 'text-[#244F40]'}`}
-            />
-            <span>
-              {isCapturingAudio
-                ? isUploadingAudio
-                  ? 'Analyzing...'
-                  : 'Stop Capture'
-                : 'Speaker Capture'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleMic}
-            title={
-              micSupported
-                ? 'Browser Web Speech API (en-IN)'
-                : 'Requires Chrome or Edge Web Speech API'
-            }
-            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              isListeningMic
+            onClick={onToggleLiveCallMic}
+            title="Start unified Live Call Mic (Web Speech en-IN with automatic Gemini Audio fallback)"
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-[11px] font-medium transition-colors ${
+              isLiveMicActive
                 ? 'border-[#B24C2B] bg-[#B24C2B] text-white'
                 : 'border-[#D8D2C5] bg-[#FAF8F4] text-[#1C1B18] hover:bg-[#E6E0D4]'
             }`}
           >
-            {isListeningMic ? (
+            {isLiveMicActive ? (
               <>
                 <MicOff className="h-3 w-3" />
-                <span>Stop Mic</span>
+                <span>
+                  {isAudioFallbackActive
+                    ? isUploadingAudio
+                      ? 'Stop Mic (Transcribing...)'
+                      : `Stop Mic (${audioCountdownSec}s)`
+                    : 'Stop Mic'}
+                </span>
               </>
             ) : (
               <>
-                <Mic className="h-3 w-3" />
-                <span>Live Mic</span>
+                <Mic className="h-3 w-3 text-[#244F40]" />
+                <span>Live Call Mic</span>
               </>
             )}
           </button>
+
+          {isLiveMicActive && isWebSpeechActive && (
+            <button
+              type="button"
+              onClick={onAnalyzeMicNow}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#244F40] bg-[#EBF2EE] px-2.5 py-1 text-[11px] font-semibold text-[#244F40] hover:bg-[#DCE9E2]"
+            >
+              <Send className="h-3 w-3" />
+              <span>Analyze Now</span>
+            </button>
+          )}
 
           <button
             type="button"

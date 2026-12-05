@@ -14,7 +14,7 @@ body {
   0%,
   100% {
     transform: scale(0.92);
-    opacity: 0.72;
+    opacity: 0.78;
   }
   50% {
     transform: scale(1.08);
@@ -22,6 +22,38 @@ body {
   }
 }
 
+@keyframes breatheHaloOuter {
+  0%,
+  100% {
+    transform: scale(0.88);
+    opacity: 0.25;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.55;
+  }
+}
+
+@keyframes breatheHaloMid {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.4;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 0.8;
+  }
+}
+
 .animate-breathe-slow {
-  animation: breatheSlow 4s ease-in-out infinite;
+  animation: breatheSlow 4.8s ease-in-out infinite;
+}
+
+.animate-breathe-halo-outer {
+  animation: breatheHaloOuter 5.4s ease-in-out infinite;
+}
+
+.animate-breathe-halo-mid {
+  animation: breatheHaloMid 5.4s ease-in-out infinite;
 }

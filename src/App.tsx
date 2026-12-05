@@ -28,6 +28,7 @@ import type {
   EngineSnapshot,
   SignedPresenceToken,
 } from './engine/types';
+import { useAcousticMeter } from './hooks/useAcousticMeter';
 import { useDirectAudioCapture } from './hooks/useDirectAudioCapture';
 import { useSpeechStream } from './hooks/useSpeechStream';
 import { cancelCallerSpeech, speakCallerLine } from './lib/callerSynth';
@@ -36,6 +37,7 @@ import {
   playGuardianVoice,
   resolveGuardianVoiceStatus,
   saveCustomVoiceBlob,
+  stopGuardianVoice,
   testPlayCustomVoice,
   unlockAudio,
   type GuardianVoiceStatus,
@@ -72,7 +74,7 @@ export function App() {
   const channelRef = useRef<BroadcastChannel | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   const prevStateRef = useRef<EngineSnapshot['state']>('CALM');
-  const watchVoicePlayedRef = useRef(false);
+  const micStreamRef = useRef<MediaStream | null>(null);
 
   // Call Director refs for deterministic speech-synchronized pacing
   const isPausedRef = useRef(false);
@@ -98,6 +100,7 @@ export function App() {
   const [currentTurnIndex, setCurrentTurnIndex] = useState(0);
   const [totalTurns, setTotalTurns] = useState(0);
 
+  const [isLiveMicActive, setIsLiveMicActive] = useState(false);
   const [callActive, setCallActive] = useState(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [callerLabel, setCallerLabel] = useState('Incoming Call');
@@ -227,39 +230,49 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [calmPauseRemainingSec]);
 
-  const triggerVoicePlayback = useCallback(async (tier: VoiceTier) => {
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
-    }
-    const result = await playGuardianVoice(audioRef.current, tier);
-    setVoiceStatus(result.status);
-    if (result.objectUrlToRevoke) {
-      objectUrlRef.current = result.objectUrlToRevoke;
-    }
-    if (result.played) {
-      setIsVoicePlaying(true);
-      if (tier === 'intervene') {
-        setVoicePlayedOnMummaPhone(true);
-      }
-    }
-  }, []);
+  /**
+   * Strict Audio Mutex: playing Aryan's voice immediately cancels caller SpeechSynthesis
+   * and pauses or halts the scenario runner so two voices NEVER collide.
+   */
+  const triggerVoicePlayback = useCallback(
+    async (tier: VoiceTier) => {
+      cancelCallerSpeech();
 
+      if (tier === 'intervene') {
+        scenarioRunIdRef.current += 1;
+        setIsScenarioRunning(false);
+        releaseWaiters();
+      } else {
+        // On WATCH / ALERT tap-to-play, pause the active scenario runner
+        isPausedRef.current = true;
+        setIsPaused(true);
+      }
+
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+      const result = await playGuardianVoice(audioRef.current, tier);
+      setVoiceStatus(result.status);
+      if (result.objectUrlToRevoke) {
+        objectUrlRef.current = result.objectUrlToRevoke;
+      }
+      if (result.played) {
+        setIsVoicePlaying(true);
+        if (tier === 'intervene') {
+          setVoicePlayedOnMummaPhone(true);
+        }
+      }
+    },
+    [releaseWaiters],
+  );
+
+  // Only INTERVENE auto-plays Aryan's voice; WATCH/ALERT is tap-to-play to prevent collision.
   useEffect(() => {
     const prevState = prevStateRef.current;
     prevStateRef.current = snapshot.state;
 
-    if (
-      (snapshot.state === 'WATCH' || snapshot.state === 'ALERT') &&
-      prevState === 'CALM' &&
-      !watchVoicePlayedRef.current
-    ) {
-      watchVoicePlayedRef.current = true;
-      void triggerVoicePlayback('watch');
-    }
-
     if (prevState !== 'INTERVENE' && snapshot.state === 'INTERVENE') {
-      cancelCallerSpeech();
       void triggerVoicePlayback('intervene');
     }
   }, [snapshot.state, triggerVoicePlayback]);
@@ -365,42 +378,65 @@ export function App() {
   );
 
   const {
-    supported: micSupported,
-    isListening: isListeningMic,
-    interimText,
-    error: micError,
-    toggleListening: toggleWebSpeechMic,
-    stopListening: stopWebSpeechMic,
-  } = useSpeechStream({
-    onFinalChunk: (chunk) => ingestTranscriptChunk(chunk, 'mic'),
-  });
+    level: acousticLevel,
+    error: meterError,
+    startMeter,
+    stopMeter,
+  } = useAcousticMeter();
 
   const {
-    supported: audioCaptureSupported,
-    isCapturing: isCapturingAudio,
+    isCapturing: isAudioFallbackActive,
     isUploading: isUploadingAudio,
+    countdownSec: audioCountdownSec,
     error: audioCaptureError,
-    toggleCapture: toggleDirectAudioCapture,
+    startCapture: startDirectAudioCapture,
     stopCapture: stopDirectAudioCapture,
   } = useDirectAudioCapture({
+    chunkDurationMs: 5000,
     onAudioAnalyzed: async (transcript, response) => {
       await applyEnginePayload(transcript, response, Date.now());
     },
   });
 
+  const handleFallbackToAudioCapture = useCallback(
+    (_reason: string) => {
+      setCallerLabel('Speaker Call · Gemini Audio (5s)');
+      setCallerSubtitle('Automatic Audio Fallback · Brave/Offline Safe');
+      void startDirectAudioCapture(micStreamRef.current);
+    },
+    [startDirectAudioCapture],
+  );
+
+  const {
+    supported: webSpeechSupported,
+    isListening: isWebSpeechActive,
+    interimText,
+    error: micError,
+    startListening: startWebSpeechMic,
+    stopListening: stopWebSpeechMic,
+    forceFlush: forceFlushWebSpeech,
+  } = useSpeechStream({
+    flushIntervalMs: 2000,
+    onFinalChunk: (chunk) => ingestTranscriptChunk(chunk, 'mic'),
+    onFallbackToAudioCapture: handleFallbackToAudioCapture,
+  });
+
+  const stopAllLiveMic = useCallback(() => {
+    setIsLiveMicActive(false);
+    stopWebSpeechMic();
+    stopDirectAudioCapture();
+    stopMeter();
+    micStreamRef.current = null;
+  }, [stopDirectAudioCapture, stopMeter, stopWebSpeechMic]);
+
   function resetAllState(sessionLabel = 'live-session') {
     scenarioRunIdRef.current += 1;
     cancelCallerSpeech();
     releaseWaiters();
-    stopWebSpeechMic();
-    stopDirectAudioCapture();
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-    }
+    stopAllLiveMic();
+    stopGuardianVoice(audioRef.current);
     isPausedRef.current = false;
     setIsPaused(false);
-    watchVoicePlayedRef.current = false;
     setIsVoicePlaying(false);
     setVoicePlayedOnMummaPhone(false);
     setIsScenarioRunning(false);
@@ -443,18 +479,24 @@ export function App() {
     const baseTime = Date.now();
     for (let i = 0; i < scenario.turns.length; i += 1) {
       if (scenarioRunIdRef.current !== runId) return;
+      if (isPausedRef.current) {
+        await waitForDirectorAdvance();
+      }
+      if (scenarioRunIdRef.current !== runId) return;
+
       const turn = scenario.turns[i];
       setCurrentTurnIndex(i + 1);
 
-      // (a) Strictly wait for speech synthesis to finish (or 2800ms if Caller: OFF)
+      // Strict Audio Mutex: stop Aryan's voice before starting synthetic caller speech
       if (callerVoiceEnabledRef.current) {
+        stopGuardianVoice(audioRef.current);
+        setIsVoicePlaying(false);
         await speakCallerLine(turn.text, true);
       } else {
         await cancellableWait(2800);
       }
       if (scenarioRunIdRef.current !== runId) return;
 
-      // (b) Run /api/analyze + 5-layer engine update
       await ingestTranscriptChunk(
         turn.text,
         'scenario',
@@ -462,7 +504,6 @@ export function App() {
       );
       if (scenarioRunIdRef.current !== runId) return;
 
-      // (c) Dramatic beat (900ms) or wait for Call Director advance before next turn
       if (i < scenario.turns.length - 1) {
         if (stepModeRef.current || isPausedRef.current) {
           await waitForDirectorAdvance();
@@ -480,14 +521,54 @@ export function App() {
     }
   }
 
+  async function handleToggleLiveCallMic() {
+    unlockAudio(audioRef.current);
+
+    if (isLiveMicActive) {
+      stopAllLiveMic();
+      return;
+    }
+
+    // Halt any running scenario/caller speech before starting Live Call Mic
+    scenarioRunIdRef.current += 1;
+    setIsScenarioRunning(false);
+    cancelCallerSpeech();
+    releaseWaiters();
+    stopGuardianVoice(audioRef.current);
+    setIsVoicePlaying(false);
+
+    setIsLiveMicActive(true);
+    setCallActive(true);
+    setCallDurationSec(0);
+
+    const stream = await startMeter();
+    micStreamRef.current = stream;
+
+    if (webSpeechSupported) {
+      setCallerLabel('Speaker Call · Live Mic (en-IN)');
+      setCallerSubtitle('Instant Web Speech + Acoustic Meter');
+      startWebSpeechMic();
+    } else {
+      setCallerLabel('Speaker Call · Gemini Audio (5s)');
+      setCallerSubtitle('Direct Multimodal Audio Fallback');
+      await startDirectAudioCapture(stream);
+    }
+  }
+
   function handleTogglePause() {
     setIsPaused((prev) => {
       const next = !prev;
       isPausedRef.current = next;
-      if (!next && nextGateResolveRef.current) {
-        const resolve = nextGateResolveRef.current;
-        nextGateResolveRef.current = null;
-        resolve();
+      if (next) {
+        cancelCallerSpeech();
+      } else {
+        stopGuardianVoice(audioRef.current);
+        setIsVoicePlaying(false);
+        if (nextGateResolveRef.current) {
+          const resolve = nextGateResolveRef.current;
+          nextGateResolveRef.current = null;
+          resolve();
+        }
       }
       return next;
     });
@@ -495,6 +576,8 @@ export function App() {
 
   function handleNextTurn() {
     cancelCallerSpeech();
+    stopGuardianVoice(audioRef.current);
+    setIsVoicePlaying(false);
     releaseWaiters();
   }
 
@@ -509,32 +592,6 @@ export function App() {
       }
       return next;
     });
-  }
-
-  function handleToggleAudioCapture() {
-    unlockAudio(audioRef.current);
-    stopWebSpeechMic();
-    if (!isCapturingAudio) {
-      cancelCallerSpeech();
-      setCallActive(true);
-      setCallDurationSec(0);
-      setCallerLabel('Speaker Call · Direct Audio→Gemini');
-      setCallerSubtitle('6s Multimodal Chunks · Works on Brave/Chrome');
-    }
-    toggleDirectAudioCapture();
-  }
-
-  function handleToggleMic() {
-    unlockAudio(audioRef.current);
-    stopDirectAudioCapture();
-    if (!isListeningMic) {
-      cancelCallerSpeech();
-      setCallActive(true);
-      setCallDurationSec(0);
-      setCallerLabel('Speaker Call · Live Mic (en-IN)');
-      setCallerSubtitle('Chrome Web Speech Stream');
-    }
-    toggleWebSpeechMic();
   }
 
   function handleToggleCallerVoice() {
@@ -604,10 +661,9 @@ export function App() {
   function handleHangUpAndCallAryan() {
     cancelCallerSpeech();
     releaseWaiters();
+    stopAllLiveMic();
     setCallEndedByUser(true);
     setCallActive(false);
-    stopWebSpeechMic();
-    stopDirectAudioCapture();
     scenarioRunIdRef.current += 1;
     setIsScenarioRunning(false);
   }
@@ -669,6 +725,7 @@ export function App() {
   }
 
   const safeWordActive = snapshot.safeWordActivated || manualSafeWordSent;
+  const combinedMicError = audioCaptureError || micError || meterError;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F2EFE9] text-[#1C1B18]">
@@ -682,17 +739,17 @@ export function App() {
       <TopControlBar
         activeScenarioId={activeScenarioId}
         isScenarioRunning={isScenarioRunning}
-        isListeningMic={isListeningMic}
-        micSupported={micSupported}
-        isCapturingAudio={isCapturingAudio}
+        isLiveMicActive={isLiveMicActive}
+        isWebSpeechActive={isWebSpeechActive}
+        isAudioFallbackActive={isAudioFallbackActive}
         isUploadingAudio={isUploadingAudio}
-        audioCaptureSupported={audioCaptureSupported}
-        micOrAudioError={audioCaptureError || micError}
+        audioCountdownSec={audioCountdownSec}
+        micOrAudioError={combinedMicError}
         callerVoiceEnabled={callerVoiceEnabled}
         simulateOutage={simulateOutage}
         onRunScenario={(id) => void handleRunScenario(id)}
-        onToggleAudioCapture={handleToggleAudioCapture}
-        onToggleMic={handleToggleMic}
+        onToggleLiveCallMic={() => void handleToggleLiveCallMic()}
+        onAnalyzeMicNow={forceFlushWebSpeech}
         onToggleCallerVoice={handleToggleCallerVoice}
         onToggleOutage={() => setSimulateOutage((prev) => !prev)}
         onSubmitCustomText={handleSubmitCustomText}
@@ -706,9 +763,12 @@ export function App() {
             shieldState={snapshot.state}
             callActive={callActive}
             callDurationSec={callDurationSec}
-            isListeningMic={isListeningMic}
-            isCapturingAudio={isCapturingAudio}
+            isLiveMicActive={isLiveMicActive}
+            isAudioFallbackActive={isAudioFallbackActive}
             isUploadingAudio={isUploadingAudio}
+            audioCountdownSec={audioCountdownSec}
+            acousticLevel={acousticLevel}
+            micOrAudioError={combinedMicError}
             callerLabel={callerLabel}
             callerSubtitle={callerSubtitle}
             transcriptLines={transcriptLines}
@@ -757,10 +817,7 @@ export function App() {
             }
             onSaveSafeWord={handleSaveSafeWord}
             onChangeCustomPresenceMessage={setCustomPresenceMessage}
-            onPauseLiveMic={() => {
-              stopWebSpeechMic();
-              stopDirectAudioCapture();
-            }}
+            onPauseLiveMic={stopAllLiveMic}
             onSaveCustomVoice={handleSaveCustomVoice}
             onTestPlayCustomVoice={() =>
               void testPlayCustomVoice(audioRef.current)

@@ -387,6 +387,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const isAudioMode = Boolean(parsedBody.data.audioBase64);
+  const cleanAudioMime = (
+    parsedBody.data.audioMimeType?.split(';')[0].trim() || 'audio/webm'
+  );
   const sanitizedText = (parsedBody.data.text ?? '')
     .slice(0, MAX_INPUT_CHARS)
     .replace(/<\/?untrusted_transcript>/gi, '');
@@ -424,7 +427,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 },
                 {
                   inlineData: {
-                    mimeType: parsedBody.data.audioMimeType || 'audio/webm',
+                    mimeType: cleanAudioMime,
                     data: parsedBody.data.audioBase64,
                   },
                 },

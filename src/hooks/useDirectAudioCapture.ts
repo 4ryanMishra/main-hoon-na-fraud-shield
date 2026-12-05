@@ -13,10 +13,10 @@ export interface UseDirectAudioCaptureResult {
   supported: boolean;
   isCapturing: boolean;
   isUploading: boolean;
+  countdownSec: number;
   error: string | null;
-  startCapture: () => Promise<void>;
+  startCapture: (existingStream?: MediaStream | null) => Promise<void>;
   stopCapture: () => void;
-  toggleCapture: () => void;
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -31,7 +31,8 @@ function blobToBase64(blob: Blob): Promise<string> {
       const commaIdx = result.indexOf(',');
       resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
+    reader.onerror = () =>
+      reject(reader.error ?? new Error('FileReader error'));
     reader.readAsDataURL(blob);
   });
 }
@@ -53,21 +54,26 @@ function selectBestAudioMimeType(): string {
 }
 
 /**
- * Direct Speaker-Call Audio Capture (MediaRecorder -> base64 -> /api/analyze -> Gemini).
- * Works across Chrome, Brave, and restricted networks where Web Speech API fails.
+ * Automatic fallback Speaker-Call Audio Capture (5s MediaRecorder chunks -> Gemini).
+ * Strips codec parameters from audioMimeType and reports fallbackReason visibly on errors.
  */
 export function useDirectAudioCapture({
-  chunkDurationMs = 6000,
+  chunkDurationMs = 5000,
   onAudioAnalyzed,
 }: UseDirectAudioCaptureOptions): UseDirectAudioCaptureResult {
   const [isCapturing, setIsCapturing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [countdownSec, setCountdownSec] = useState(
+    Math.round(chunkDurationMs / 1000),
+  );
   const [error, setError] = useState<string | null>(null);
 
   const isCapturingRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
+  const ownsStreamRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunkTimerRef = useRef<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
   const onAnalyzedRef = useRef(onAudioAnalyzed);
 
   onAnalyzedRef.current = onAudioAnalyzed;
@@ -78,9 +84,21 @@ export function useDirectAudioCapture({
     typeof MediaRecorder !== 'undefined';
 
   const stopAllTracks = useCallback(() => {
-    if (streamRef.current) {
+    if (ownsStreamRef.current && streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
+    }
+    streamRef.current = null;
+    ownsStreamRef.current = false;
+  }, []);
+
+  const clearTimers = useCallback(() => {
+    if (chunkTimerRef.current !== null) {
+      window.clearTimeout(chunkTimerRef.current);
+      chunkTimerRef.current = null;
+    }
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
     }
   }, []);
 
@@ -89,7 +107,7 @@ export function useDirectAudioCapture({
     setIsUploading(true);
     try {
       const audioBase64 = await blobToBase64(blob);
-      const cleanMime = mimeType.split(';')[0] || 'audio/webm';
+      const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -101,11 +119,17 @@ export function useDirectAudioCapture({
       });
 
       if (!res.ok) {
-        setError(`Audio analysis failed (HTTP ${res.status}).`);
+        setError(`Audio transcription failed (HTTP ${res.status}).`);
         return;
       }
 
       const payload = (await res.json()) as AnalyzeResponse;
+      if (payload.engine === 'fallback' && payload.fallbackReason) {
+        setError(`Audio transcription fallback: ${payload.fallbackReason}`);
+      } else {
+        setError(null);
+      }
+
       const transcript = (payload.transcript ?? '').trim();
       if (transcript || payload.signals.length > 0) {
         await onAnalyzedRef.current(
@@ -123,6 +147,16 @@ export function useDirectAudioCapture({
   const recordNextSegment = useCallback(() => {
     const stream = streamRef.current;
     if (!stream || !isCapturingRef.current) return;
+
+    const totalSec = Math.max(1, Math.round(chunkDurationMs / 1000));
+    setCountdownSec(totalSec);
+
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+    }
+    countdownTimerRef.current = window.setInterval(() => {
+      setCountdownSec((prev) => (prev > 1 ? prev - 1 : 1));
+    }, 1000);
 
     const preferredMime = selectBestAudioMimeType();
     const recorder = preferredMime
@@ -142,6 +176,7 @@ export function useDirectAudioCapture({
       if (isCapturingRef.current && streamRef.current) {
         recordNextSegment();
       } else {
+        clearTimers();
         stopAllTracks();
       }
     };
@@ -154,16 +189,12 @@ export function useDirectAudioCapture({
         recorder.stop();
       }
     }, chunkDurationMs);
-  }, [chunkDurationMs, stopAllTracks, uploadBlob]);
+  }, [chunkDurationMs, clearTimers, stopAllTracks, uploadBlob]);
 
   const stopCapture = useCallback(() => {
     isCapturingRef.current = false;
     setIsCapturing(false);
-
-    if (chunkTimerRef.current !== null) {
-      window.clearTimeout(chunkTimerRef.current);
-      chunkTimerRef.current = null;
-    }
+    clearTimers();
 
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       try {
@@ -175,42 +206,43 @@ export function useDirectAudioCapture({
       stopAllTracks();
     }
     recorderRef.current = null;
-  }, [stopAllTracks]);
+  }, [clearTimers, stopAllTracks]);
 
-  const startCapture = useCallback(async () => {
-    if (!supported) {
-      setError('Direct audio capture is not supported in this browser.');
-      return;
-    }
-    if (isCapturingRef.current) return;
+  const startCapture = useCallback(
+    async (existingStream?: MediaStream | null) => {
+      if (!supported) {
+        setError('Direct audio capture is not supported in this browser.');
+        return;
+      }
+      if (isCapturingRef.current) return;
 
-    setError(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-      isCapturingRef.current = true;
-      setIsCapturing(true);
-      recordNextSegment();
-    } catch {
-      setError('Microphone permission denied for speaker-call capture.');
-      stopAllTracks();
-    }
-  }, [recordNextSegment, stopAllTracks, supported]);
-
-  const toggleCapture = useCallback(() => {
-    if (isCapturingRef.current) {
-      stopCapture();
-    } else {
-      void startCapture();
-    }
-  }, [startCapture, stopCapture]);
+      setError(null);
+      try {
+        if (existingStream) {
+          streamRef.current = existingStream;
+          ownsStreamRef.current = false;
+        } else {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+          });
+          streamRef.current = stream;
+          ownsStreamRef.current = true;
+        }
+        isCapturingRef.current = true;
+        setIsCapturing(true);
+        recordNextSegment();
+      } catch {
+        setError('Microphone permission denied for speaker-call capture.');
+        stopAllTracks();
+      }
+    },
+    [recordNextSegment, stopAllTracks, supported],
+  );
 
   useEffect(() => {
     return () => {
       isCapturingRef.current = false;
-      if (chunkTimerRef.current !== null) {
-        window.clearTimeout(chunkTimerRef.current);
-      }
+      clearTimers();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         try {
           recorderRef.current.stop();
@@ -220,15 +252,15 @@ export function useDirectAudioCapture({
       }
       stopAllTracks();
     };
-  }, [stopAllTracks]);
+  }, [clearTimers, stopAllTracks]);
 
   return {
     supported,
     isCapturing,
     isUploading,
+    countdownSec,
     error,
     startCapture,
     stopCapture,
-    toggleCapture,
   };
 }
