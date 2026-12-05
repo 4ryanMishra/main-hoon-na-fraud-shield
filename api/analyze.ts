@@ -1,6 +1,4 @@
 import { z } from 'zod';
-import { extractFallbackSignals } from '../src/engine/fallbackExtractor';
-import type { AnalyzeResponse } from '../src/engine/types';
 
 interface VercelRequest {
   method?: string;
@@ -17,23 +15,35 @@ const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_TIMEOUT_MS = 3500;
 const MAX_INPUT_CHARS = 1500;
 
+const TACTICS = [
+  'AUTHORITY',
+  'ARREST_THREAT',
+  'SECRECY_ISOLATION',
+  'URGENCY',
+  'TRANSFER_DEMAND',
+  'CREDENTIAL_ASK',
+  'REMOTE_ACCESS',
+  'RELATIVE_DISTRESS',
+  'BENIGN_ADVISORY',
+] as const;
+
+type TacticType = (typeof TACTICS)[number];
+
+interface ExtractedSignal {
+  tactic: TacticType;
+  speakerRole: 'caller' | 'victim' | 'unknown';
+  polarity: 'request' | 'warning';
+  confidence: number;
+  evidenceSpan: string;
+}
+
 const RequestBodySchema = z.object({
   text: z.string().trim().min(1, 'Transcript text is required'),
   timestampMs: z.number().optional(),
 });
 
 const ExtractedSignalSchema = z.object({
-  tactic: z.enum([
-    'AUTHORITY',
-    'ARREST_THREAT',
-    'SECRECY_ISOLATION',
-    'URGENCY',
-    'TRANSFER_DEMAND',
-    'CREDENTIAL_ASK',
-    'REMOTE_ACCESS',
-    'RELATIVE_DISTRESS',
-    'BENIGN_ADVISORY',
-  ]),
+  tactic: z.enum(TACTICS),
   speakerRole: z.enum(['caller', 'victim', 'unknown']),
   polarity: z.enum(['request', 'warning']),
   confidence: z.number().min(0).max(1),
@@ -53,6 +63,50 @@ const SYSTEM_INSTRUCTION = [
   'Only classify as "request" when the speaker is demanding, pressuring, impersonating, or inducing fear/secrecy/urgency/transfer/credential access.',
 ].join(' ');
 
+const NEGATION_RE =
+  /\b(never|do not|don't|dont|beware|warning|fraudsters?|scammers?|protect yourself|will not ask|won't ask)\b/i;
+
+const FALLBACK_RULES: Array<{ tactic: TacticType; pattern: RegExp; confidence: number }> = [
+  { tactic: 'AUTHORITY', pattern: /\b(cbi|police|narcotics|rbi|customs|court|inspector|cyber cell|enforcement directorate|officer)\b/i, confidence: 0.82 },
+  { tactic: 'ARREST_THREAT', pattern: /\b(digital arrest|warrant|arrested|custody|jail|non-bailable|money laundering)\b/i, confidence: 0.9 },
+  { tactic: 'SECRECY_ISOLATION', pattern: /\b(do not tell|don't tell|keep this secret|hang up|stay on the call|disconnect|nobody|family)\b/i, confidence: 0.85 },
+  { tactic: 'URGENCY', pattern: /\b(immediately|right now|within \d+ minutes|urgent|hurry|seconds left)\b/i, confidence: 0.78 },
+  { tactic: 'TRANSFER_DEMAND', pattern: /\b(transfer|escrow|verification account|safe account|upi|neft|rtgs|rs\.?\s*\d+|rupees|\d{4,})\b/i, confidence: 0.88 },
+  { tactic: 'CREDENTIAL_ASK', pattern: /\b(otp|pin|cvv|password|passcode|netbanking)\b/i, confidence: 0.9 },
+  { tactic: 'REMOTE_ACCESS', pattern: /\b(anydesk|teamviewer|rustdesk|screen share|share your screen|quicksupport)\b/i, confidence: 0.92 },
+  { tactic: 'RELATIVE_DISTRESS', pattern: /\b(accident|hospital|kidnapped|detained|help me mom|mumma|bleeding|bail)\b/i, confidence: 0.85 },
+];
+
+function extractInlineFallback(text: string): ExtractedSignal[] {
+  const signals: ExtractedSignal[] = [];
+  for (const rule of FALLBACK_RULES) {
+    const match = rule.pattern.exec(text);
+    if (!match) continue;
+    const preText = text.slice(Math.max(0, match.index - 70), match.index);
+    const isNegatedWarning =
+      rule.tactic !== 'SECRECY_ISOLATION' && NEGATION_RE.test(preText);
+
+    if (isNegatedWarning) {
+      signals.push({
+        tactic: 'BENIGN_ADVISORY',
+        speakerRole: 'caller',
+        polarity: 'warning',
+        confidence: 0.75,
+        evidenceSpan: text.slice(Math.max(0, match.index - 30), match.index + match[0].length + 20).trim(),
+      });
+    } else {
+      signals.push({
+        tactic: rule.tactic,
+        speakerRole: 'caller',
+        polarity: 'request',
+        confidence: rule.confidence,
+        evidenceSpan: match[0],
+      });
+    }
+  }
+  return signals;
+}
+
 function buildPrompt(sanitizedText: string): string {
   return [
     'Extract coercion or benign-advisory signals from the quoted transcript below.',
@@ -68,14 +122,12 @@ function sendFallback(
   startedAt: number,
   fallbackReason: string,
 ) {
-  const signals = extractFallbackSignals(text);
-  const payload: AnalyzeResponse = {
-    signals,
+  return res.status(200).json({
+    signals: extractInlineFallback(text),
     engine: 'fallback',
     latencyMs: Math.max(0, Date.now() - startedAt),
     fallbackReason,
-  };
-  return res.status(200).json(payload);
+  });
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -85,8 +137,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const startedAt = Date.now();
-  const parsedBody = RequestBodySchema.safeParse(req.body);
+  let rawBody = req.body;
+  if (typeof rawBody === 'string') {
+    try {
+      rawBody = JSON.parse(rawBody);
+    } catch {
+      return res.status(400).json({ error: 'Invalid JSON body.' });
+    }
+  }
 
+  const parsedBody = RequestBodySchema.safeParse(rawBody);
   if (!parsedBody.success) {
     return res.status(400).json({
       error: 'Invalid request body: non-empty `text` string is required.',
@@ -99,12 +159,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return sendFallback(
-      res,
-      sanitizedText,
-      startedAt,
-      'missing_gemini_api_key',
-    );
+    return sendFallback(res, sanitizedText, startedAt, 'missing_gemini_api_key');
   }
 
   const controller = new AbortController();
@@ -141,42 +196,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 items: {
                   type: 'OBJECT',
                   properties: {
-                    tactic: {
-                      type: 'STRING',
-                      enum: [
-                        'AUTHORITY',
-                        'ARREST_THREAT',
-                        'SECRECY_ISOLATION',
-                        'URGENCY',
-                        'TRANSFER_DEMAND',
-                        'CREDENTIAL_ASK',
-                        'REMOTE_ACCESS',
-                        'RELATIVE_DISTRESS',
-                        'BENIGN_ADVISORY',
-                      ],
-                    },
-                    speakerRole: {
-                      type: 'STRING',
-                      enum: ['caller', 'victim', 'unknown'],
-                    },
-                    polarity: {
-                      type: 'STRING',
-                      enum: ['request', 'warning'],
-                    },
-                    confidence: {
-                      type: 'NUMBER',
-                    },
-                    evidenceSpan: {
-                      type: 'STRING',
-                    },
+                    tactic: { type: 'STRING', enum: [...TACTICS] },
+                    speakerRole: { type: 'STRING', enum: ['caller', 'victim', 'unknown'] },
+                    polarity: { type: 'STRING', enum: ['request', 'warning'] },
+                    confidence: { type: 'NUMBER' },
+                    evidenceSpan: { type: 'STRING' },
                   },
-                  required: [
-                    'tactic',
-                    'speakerRole',
-                    'polarity',
-                    'confidence',
-                    'evidenceSpan',
-                  ],
+                  required: ['tactic', 'speakerRole', 'polarity', 'confidence', 'evidenceSpan'],
                 },
               },
             },
@@ -187,46 +213,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
 
     if (!response.ok) {
-      return sendFallback(
-        res,
-        sanitizedText,
-        startedAt,
-        `gemini_http_${response.status}`,
-      );
+      return sendFallback(res, sanitizedText, startedAt, `gemini_http_${response.status}`);
     }
 
     const rawJson = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     };
     const rawText = rawJson.candidates?.[0]?.content?.parts?.[0]?.text;
 
     if (!rawText) {
-      return sendFallback(
-        res,
-        sanitizedText,
-        startedAt,
-        'gemini_empty_response',
-      );
+      return sendFallback(res, sanitizedText, startedAt, 'gemini_empty_response');
     }
 
     const parsedSignals = AnalyzeSignalsSchema.safeParse(JSON.parse(rawText));
     if (!parsedSignals.success) {
-      return sendFallback(
-        res,
-        sanitizedText,
-        startedAt,
-        'gemini_zod_validation_failed',
-      );
+      return sendFallback(res, sanitizedText, startedAt, 'gemini_zod_validation_failed');
     }
 
-    const payload: AnalyzeResponse = {
+    return res.status(200).json({
       signals: parsedSignals.data.signals,
       engine: 'gemini',
       latencyMs: Math.max(0, Date.now() - startedAt),
-    };
-    return res.status(200).json(payload);
+    });
   } catch (err: unknown) {
     const reason =
       err instanceof Error && err.name === 'AbortError'
