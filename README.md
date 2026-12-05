@@ -126,9 +126,9 @@ Every metric in the center **5-Layer Formal Coercion Control Plane** (`src/compo
 
 Over the frame of discernment $\Theta = \{C, B\}$ ($C = \text{Coercive}$, $B = \text{Benign}$), each turn assigns basic probability masses $m_t(C), m_t(B), m_t(\Theta)$ where $m_t(\Theta)$ explicitly quantifies **epistemic ignorance** instead of pretending an uncalibrated LLM score is a probability:
 
-$$m_t(C) = \operatorname{clamp}(w_{\text{tactic}} \cdot c_t,\; 0,\; 0.85) \quad \text{for } \text{polarity} = \text{request}$$
+$$m_t(C) = \text{clamp}(w_{\text{tactic}} \cdot c_t,\; 0,\; 0.85) \quad \text{for } \text{polarity} = \text{request}$$
 
-$$m_t(B) = \operatorname{clamp}(0.45 \cdot c_t,\; 0,\; 0.70) \quad \text{for } \text{polarity} = \text{warning}$$
+$$m_t(B) = \text{clamp}(0.45 \cdot c_t,\; 0,\; 0.70) \quad \text{for } \text{polarity} = \text{warning}$$
 
 Sequential evidence combines via **Dempster's Rule of Combination**, exposing contradiction mass $K$ whenever scammers hide coercion inside polite framing:
 
@@ -136,7 +136,7 @@ $$K = m_1(C)m_2(B) + m_1(B)m_2(C)$$
 
 $$m_{12}(C) = \frac{m_1(C)m_2(C) + m_1(C)m_2(\Theta) + m_1(\Theta)m_2(C)}{1 - K}, \qquad m_{12}(\Theta) = \frac{m_1(\Theta)m_2(\Theta)}{1 - K}$$
 
-$$\operatorname{Bel}(C) = m(C), \qquad \operatorname{Pl}(C) = 1 - m(B)$$
+$$\text{Bel}(C) = m(C), \qquad \text{Pl}(C) = 1 - m(B)$$
 
 ---
 
@@ -185,7 +185,7 @@ Higher entropy distinguishes coordinated multi-tactic social engineering (Author
 
 Every perception event, state transition, invariant trip, and guardian takeover is hashed via browser `crypto.subtle.digest('SHA-256', ...)` into an append-only chain:
 
-$$H_n = \operatorname{SHA-256}\!\big(H_{n-1} \parallel \text{canonicalJSON}(e_n)\big)$$
+$$H_n = \text{SHA-256}\!\big(H_{n-1} \parallel \text{canonicalJSON}(e_n)\big)$$
 
 Judges can click **`Tamper Block #1`** and **`Verify Chain`** in the below-the-fold Engineering Workbench to mutate a historical record live and watch the cryptographic verifier pinpoint the exact corrupted block (`TAMPER DETECTED AT BLOCK #1`).
 
