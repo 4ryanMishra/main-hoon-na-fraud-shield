@@ -1,64 +1,86 @@
-import { ExtractedSignal, TacticType } from './types';
+import type { CialdiniBucket, EntropyMetrics, ExtractedSignal, TacticType } from './types';
 
-type CialdiniBucket =
-  | 'AUTHORITY'
-  | 'URGENCY'
-  | 'ISOLATION'
-  | 'FEAR'
-  | 'CREDENTIAL'
-  | 'DISTRESS';
+const ALL_BUCKETS: CialdiniBucket[] = [
+  'AUTHORITY',
+  'URGENCY',
+  'ISOLATION',
+  'FEAR',
+  'CREDENTIAL',
+  'DISTRESS',
+];
 
-function mapToCialdiniBucket(tactic: TacticType): CialdiniBucket | null {
-  switch (tactic) {
-    case 'AUTHORITY':
-      return 'AUTHORITY';
-    case 'URGENCY':
-    case 'TRANSFER_DEMAND':
-      return 'URGENCY';
-    case 'SECRECY_ISOLATION':
-      return 'ISOLATION';
-    case 'ARREST_THREAT':
-      return 'FEAR';
-    case 'CREDENTIAL_ASK':
-    case 'REMOTE_ACCESS':
-      return 'CREDENTIAL';
-    case 'RELATIVE_DISTRESS':
-      return 'DISTRESS';
-    case 'BENIGN_ADVISORY':
-      return null;
-  }
+const TACTIC_TO_BUCKET: Partial<Record<TacticType, CialdiniBucket>> = {
+  AUTHORITY: 'AUTHORITY',
+  URGENCY: 'URGENCY',
+  TRANSFER_DEMAND: 'URGENCY',
+  SECRECY_ISOLATION: 'ISOLATION',
+  ARREST_THREAT: 'FEAR',
+  CREDENTIAL_ASK: 'CREDENTIAL',
+  REMOTE_ACCESS: 'CREDENTIAL',
+  RELATIVE_DISTRESS: 'DISTRESS',
+};
+
+export function createInitialEntropy(): EntropyMetrics {
+  return {
+    shannonBits: 0,
+    activeBuckets: [],
+    bucketCounts: {
+      AUTHORITY: 0,
+      URGENCY: 0,
+      ISOLATION: 0,
+      FEAR: 0,
+      CREDENTIAL: 0,
+      DISTRESS: 0,
+    },
+  };
 }
 
 /**
- * Computes Cialdini Tactic Diversity Shannon Entropy H(T) in bits
- * across active `polarity === 'request'` coercion signals.
- * Single-topic or benign calls remain at 0.00 bits; multi-vector coercion spikes H(T).
+ * Computes Shannon Entropy H(T) = -sum(p_i * log2(p_i)) over Cialdini coercion buckets
+ * for active `polarity === 'request'` signals. Single-topic or benign calls remain near 0.00 bits.
  */
-export function computeCialdiniEntropy(
-  signals: readonly ExtractedSignal[]
-): number {
-  const counts = new Map<CialdiniBucket, number>();
-  let total = 0;
+export function computeCialdiniEntropy(signals: ExtractedSignal[]): EntropyMetrics {
+  const bucketCounts: Record<CialdiniBucket, number> = {
+    AUTHORITY: 0,
+    URGENCY: 0,
+    ISOLATION: 0,
+    FEAR: 0,
+    CREDENTIAL: 0,
+    DISTRESS: 0,
+  };
 
+  let total = 0;
   for (const signal of signals) {
     if (signal.polarity !== 'request' || signal.tactic === 'BENIGN_ADVISORY') {
       continue;
     }
-    const bucket = mapToCialdiniBucket(signal.tactic);
-    if (!bucket) continue;
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
-    total += 1;
+    const bucket = TACTIC_TO_BUCKET[signal.tactic];
+    if (bucket) {
+      bucketCounts[bucket] += 1;
+      total += 1;
+    }
   }
 
-  if (total === 0 || counts.size <= 1) {
-    return 0;
+  if (total === 0) {
+    return createInitialEntropy();
   }
 
+  const activeBuckets = ALL_BUCKETS.filter((b) => bucketCounts[b] > 0);
   let entropy = 0;
-  for (const count of counts.values()) {
-    const p = count / total;
-    entropy -= p * Math.log2(p);
+
+  for (const bucket of activeBuckets) {
+    const p = bucketCounts[bucket] / total;
+    if (p > 0) {
+      entropy -= p * Math.log2(p);
+    }
   }
 
-  return Number(entropy.toFixed(4));
+  // Guard against -0
+  const shannonBits = entropy <= 1e-12 ? 0 : Number(entropy.toFixed(4));
+
+  return {
+    shannonBits,
+    activeBuckets,
+    bucketCounts,
+  };
 }

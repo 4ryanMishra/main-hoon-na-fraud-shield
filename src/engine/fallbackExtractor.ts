@@ -1,119 +1,87 @@
-import { ExtractedSignal, TacticType } from './types';
+import type { ExtractedSignal, TacticType } from './types';
 
-interface PatternRule {
-  tactic: TacticType;
-  regex: RegExp;
+interface TriggerRule {
+  tactic: Exclude<TacticType, 'BENIGN_ADVISORY'>;
   confidence: number;
+  pattern: RegExp;
 }
 
-const COERCIVE_RULES: PatternRule[] = [
+const CLAUSE_ADVISORY_FRAME =
+  /\b(?:fraudsters?|scammers?|con\s+artists?|criminals?|impersonators?)\s+(?:will|may|might|often|can|try\s+to|could)\b|\b(?:if\s+(?:anyone|someone)\s+(?:asks|tells|pressures|threatens|forces)\s+you)\b|\b(?:beware|fraud\s+alert|security\s+advisory|fraud\s+awareness|safety\s+reminder|official\s+advisory|bank\s+advisory|public\s+notice)\b|\b(?:our\s+bank|real\s+banks?|genuine\s+banks?|indian\s+police|cbi|rbi|officials?)\s+(?:will\s+)?never\b|\bwe\s+never\s+(?:ask|request|demand|conduct|call)\b|\b(?:never|do\s+not|don'?t)\s+(?:share|ask|give|disclose|reveal|transfer|send|pay|install|download|provide|tell\s+(?:anyone\s+)?(?:your\s+)?(?:otp|pin|password|cvv))\b/i;
+
+const PRE_TRIGGER_NEGATION_MARKERS = [
+  'never',
+  'do not',
+  "don't",
+  'dont',
+  'beware',
+  'warning',
+  'never ask',
+  'never share',
+  'fraudsters will ask',
+  'do not transfer',
+  "don't transfer",
+  'never transfer',
+  'do not share',
+  "don't share",
+  'never disclose',
+  'never reveal',
+  'do not pay',
+  "don't pay",
+  'never pay',
+  'do not install',
+  "don't install",
+  'never install',
+];
+
+// Secrecy/isolation phrases are coercive commands even though they contain "don't" / "do not" / "never".
+const SECRECY_COMMAND_PATTERN =
+  /\b(?:don'?t|do\s+not|never)\s+(?:tell|inform|call|speak\s+to|talk\s+to|mention(?:\s+this)?\s+to|hang\s+up|disconnect|leave\s+the\s+(?:call|video)|involve)\b|\b(?:keep\s+(?:this|it)\s+(?:strictly\s+)?(?:confidential|secret|private)|secret\s+(?:investigation|inquiry|case)|nobody\s+(?:should|must|can)\s+know|stay\s+on\s+(?:the\s+)?(?:line|call|video\s+call)|do\s+not\s+cut\s+the\s+call|don'?t\s+cut\s+the\s+call|keep\s+(?:your\s+)?camera\s+on)\b/gi;
+
+const TRIGGER_RULES: TriggerRule[] = [
   {
     tactic: 'ARREST_THREAT',
-    regex:
-      /\b(digital\s+arrest|arrest\s+warrant|non[-\s]?bailable\s+warrant|warrant\s+(?:has\s+been\s+)?issued|custody|under\s+arrest|money\s+laundering\s+case|narcotics\s+parcel|freeze\s+(?:all\s+)?your\s+(?:bank\s+)?accounts?|fir\s+(?:has\s+been\s+)?(?:filed|registered)|seize\s+your\s+assets)\b/gi,
     confidence: 0.92,
+    pattern:
+      /\b(?:digital\s+arrest|arrest\s+warrant|non[-\s]?bailable\s+warrant|warrant\s+(?:issued|against)|money\s+laundering|narcotics\s+parcel|illegal\s+parcel|custody|frozen\s+assets|freeze\s+(?:all\s+)?your\s+accounts?|put\s+you\s+under\s+arrest|judicial\s+custody|supreme\s+court\s+order)\b/gi,
   },
   {
     tactic: 'AUTHORITY',
-    regex:
-      /\b(cbi|central\s+bureau\s+of\s+investigation|cyber\s*crime(?:\s+(?:branch|cell|division|unit))?|enforcement\s+directorate|\bed\s+officer\b|narcotics\s+control\s+bureau|\bncb\b|inspector\s+[a-z]+|sub[-\s]?inspector|superintendent\s+of\s+police|customs\s+(?:officer|department)|trai\s+(?:officer|department)|rbi\s+(?:officer|department|verification|audit)|supreme\s+court|high\s+court|magistrate|police\s+(?:headquarters|station|commissioner|officer)|income\s+tax\s+(?:officer|department))\b/gi,
-    confidence: 0.90,
-  },
-  {
-    tactic: 'SECRECY_ISOLATION',
-    regex:
-      /\b((?:do\s+not|don'?t|never)\s+(?:tell|inform|speak\s+to|talk\s+to|call|contact|share\s+(?:this|anything)\s+with)\s+(?:anyone|anybody|your\s+(?:family|son|daughter|husband|wife|dad|mom|parents)|others)|(?:do\s+not|don'?t)\s+(?:disconnect|hang\s+up|cut\s+the\s+call|leave\s+the\s+(?:call|video|room))|stay\s+on\s+(?:the\s+)?(?:line|video\s+call|call)|keep\s+(?:this|it)\s+(?:strictly\s+)?(?:secret|confidential|between\s+us)|nobody\s+(?:must|should)\s+know|confidential\s+inquiry)\b/gi,
-    confidence: 0.90,
-  },
-  {
-    tactic: 'RELATIVE_DISTRESS',
-    regex:
-      /\b((?:mom|mumma|mama|dad|papa|mother|father|ma|bhai|didi)\b[^.!?;]{0,45}\b(?:accident|hospital|icu|injured|bleeding|police\s+station|arrested|detained|stranded|crash|emergency|hurt|bail)\b|(?:accident|hospital|icu|injured|bleeding|detained|crash|emergency)\b[^.!?;]{0,45}\b(?:mom|mumma|mama|dad|papa|mother|father)\b)\b/gi,
-    confidence: 0.92,
-  },
-  {
-    tactic: 'TRANSFER_DEMAND',
-    regex:
-      /\b((?:transfer|send|pay|deposit|wire|remit)\s+(?:rs\.?|inr|₹|\$)?\s*[\d,]+|(?:transfer|send|move|deposit)\s+(?:your\s+)?(?:money|funds|amount|savings|balance)|safe\s+account|verification\s+(?:transfer|account|deposit)|escrow\s+account|upi\s+(?:transfer|payment|id)|clear\s+your\s+name\s+(?:by|via)\s+(?:transfer|paying))\b/gi,
-    confidence: 0.90,
+    confidence: 0.86,
+    pattern:
+      /\b(?:cbi|central\s+bureau\s+of\s+investigation|cyber\s+crime\s+(?:branch|cell|police)|crime\s+branch|narcotics\s+control\s+bureau|ncb|enforcement\s+directorate|ed\s+officer|rbi\s+(?:officer|verification|department)|trai|income\s+tax|customs\s+department|inspector\s+[a-z]+|deputy\s+commissioner|dcp|superintendent\s+of\s+police|police\s+headquarters|magistrate|high\s+court)\b/gi,
   },
   {
     tactic: 'CREDENTIAL_ASK',
-    regex:
-      /\b(otp|one[-\s]?time\s+password|atm\s+pin|upi\s+pin|\bpin\b|cvv|card\s+number|netbanking\s+password|bank\s+password|aadhaar\s+otp|kyc\s+pin)\b/gi,
-    confidence: 0.92,
+    confidence: 0.95,
+    pattern:
+      /\b(?:otp|one[-\s]?time\s+password|atm\s+pin|upi\s+pin|mpin|cvv|card\s+number|netbanking\s+password|read\s+(?:out\s+)?the\s+(?:\d+[-\s]?digit\s+)?code|share\s+(?:your\s+)?(?:pin|otp|password|passcode))\b/gi,
   },
   {
     tactic: 'REMOTE_ACCESS',
-    regex:
-      /\b(anydesk|teamviewer|quicksupport|rustdesk|screen\s*[-\s]?shar(?:e|ing)|remote\s+(?:access|desktop|support|control)\s+(?:app|tool|link|session)|install\s+(?:this|the)\s+(?:apk|support\s+app))\b/gi,
-    confidence: 0.92,
+    confidence: 0.95,
+    pattern:
+      /\b(?:anydesk|teamviewer|quicksupport|rustdesk|screen\s*[-\s]?shar(?:e|ing)|remote\s+(?:access|support)\s+app|download\s+(?:this\s+)?apk)\b/gi,
+  },
+  {
+    tactic: 'TRANSFER_DEMAND',
+    confidence: 0.9,
+    pattern:
+      /\b(?:transfer\s+(?:money|funds|amount|\u20B9|rs\.?|inr)?|send\s+(?:money|\u20B9|rs\.?|inr)|upi\s+transfer|neft|rtgs|imps|safe\s+account|verification\s+(?:account|transfer|deposit)|escrow\s+account|security\s+deposit|bail\s+amount|hospital\s+deposit|\u20B9\s*\d[\d,]*|\brs\.?\s*\d[\d,]*)\b/gi,
+  },
+  {
+    tactic: 'RELATIVE_DISTRESS',
+    confidence: 0.88,
+    pattern:
+      /\b(?:mom[,!]?\s+it'?s\s+me|mummy[,!]?\s+it'?s\s+me|i'?m\s+in\s+(?:a\s+)?(?:terrible\s+)?(?:car\s+)?accident|in\s+an\s+accident|bleeding|in\s+the\s+hospital|arrested\s+me|kidnapped|my\s+phone\s+(?:broke|is\s+dead)|calling\s+from\s+(?:a\s+)?(?:friend'?s|stranger'?s|police)\s+(?:phone|number)|please\s+help\s+me[,!]?\s+mom)\b/gi,
   },
   {
     tactic: 'URGENCY',
-    regex:
-      /\b(urgently|right\s+now|immediately|within\s+\d+\s+(?:minutes?|mins?|seconds?|hours?)|before\s+(?:they\s+refuse|it'?s\s+too\s+late|the\s+court\s+order|your\s+account\s+is\s+frozen)|no\s+time\s+to\s+waste|act\s+fast|deadline|without\s+delay|at\s+once)\b/gi,
-    confidence: 0.85,
+    confidence: 0.82,
+    pattern:
+      /\b(?:immediately|urgently|right\s+now|within\s+\d+\s+minutes?|before\s+it'?s\s+too\s+late|time\s+is\s+running\s+out|last\s+chance|no\s+time\s+to\s+waste|right\s+away|without\s+delay)\b/gi,
   },
 ];
-
-const ADVISORY_FRAMING_REGEX =
-  /\b(security\s+advisory|fraud\s+(?:prevention|alert|awareness|warning)|automated\s+(?:security\s+)?advisory|official\s+bank\s+advisory|public\s+awareness|safety\s+reminder)\b/i;
-
-const NEGATION_AND_ADVISORY_TOKENS = new Set([
-  'never',
-  'not',
-  'dont',
-  "don't",
-  'beware',
-  'warning',
-  'warn',
-  'avoid',
-  'refuse',
-  'fraudster',
-  'fraudsters',
-  'scammer',
-  'scammers',
-  'fake',
-  'impersonator',
-  'impersonators',
-]);
-
-const NEGATION_BIGRAMS = [
-  'do not',
-  'never ask',
-  'never share',
-  'never transfer',
-  'never conduct',
-  'never forbid',
-  'will never',
-  'no bank',
-  'no police',
-  'no officer',
-  'fraudsters will',
-  'scammers will',
-  'fraudsters may',
-  'scammers may',
-];
-
-const META_ADVISORY_MARKERS = [
-  'beware',
-  'warning',
-  'fraudster',
-  'fraudsters',
-  'scammer',
-  'scammers',
-  'never forbid',
-  'no bank',
-  'no police',
-  'no officer',
-  'real banks',
-  'real officials',
-  'advisory',
-];
-
-const CLAUSE_ADVISORY_PREFIX_REGEX =
-  /^\s*(?:please\s+remember\s*:?\s*)?(?:never\b|do\s+not\b|don'?t\b|beware\b|warning\b|fraudsters\b|scammers\b|no\s+(?:bank|police|officer|official)\b|real\s+(?:banks?|officials?|police)\s+(?:will\s+)?never\b)/i;
 
 interface WordToken {
   normalized: string;
@@ -121,13 +89,13 @@ interface WordToken {
   end: number;
 }
 
-function tokenizeWords(clause: string): WordToken[] {
+function tokenizeWords(text: string): WordToken[] {
   const tokens: WordToken[] = [];
-  const wordRegex = /[a-z0-9'’]+/gi;
+  const regex = /[a-z0-9']+|[.,!?;]/gi;
   let match: RegExpExecArray | null;
-  while ((match = wordRegex.exec(clause)) !== null) {
+  while ((match = regex.exec(text)) !== null) {
     tokens.push({
-      normalized: match[0].toLowerCase().replace(/’/g, "'"),
+      normalized: match[0].toLowerCase(),
       start: match.index,
       end: match.index + match[0].length,
     });
@@ -135,153 +103,154 @@ function tokenizeWords(clause: string): WordToken[] {
   return tokens;
 }
 
-function findTriggerWordIndex(tokens: WordToken[], charIndex: number): number {
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].end > charIndex) {
-      return i;
-    }
-  }
-  return tokens.length;
-}
-
 /**
- * Checks a 6-word pre-trigger window (and clause-level advisory framing)
- * to distinguish benign bank/official warnings from coercive demands.
+ * Checks a 6-word pre-trigger window (ignoring punctuation tokens for word counting,
+ * but stopping at hard sentence boundaries [.!?;]) for negation/advisory markers.
  */
-function isNegatedOrAdvisory(
-  clause: string,
+function hasPreTriggerNegation(
   tokens: WordToken[],
-  triggerCharIndex: number,
-  tactic: TacticType
+  matchStartIndex: number,
+  sentenceText: string,
 ): boolean {
-  if (ADVISORY_FRAMING_REGEX.test(clause)) {
+  if (CLAUSE_ADVISORY_FRAME.test(sentenceText)) {
     return true;
   }
 
-  const triggerWordIdx = findTriggerWordIndex(tokens, triggerCharIndex);
-  const windowStart = Math.max(0, triggerWordIdx - 6);
-  const preTokens = tokens.slice(windowStart, triggerWordIdx);
-  const preText = preTokens.map((t) => t.normalized).join(' ');
-
-  if (tactic === 'SECRECY_ISOLATION') {
-    // Secrecy commands inherently start with "do not tell" / "don't hang up",
-    // so only flip to warning when explicit meta-advisory framing is present.
-    return (
-      META_ADVISORY_MARKERS.some((marker) => preText.includes(marker)) ||
-      /\b(?:beware|warning|fraudsters?|scammers?|never\s+forbid|real\s+(?:officials?|banks?))\b/i.test(
-        clause
-      )
-    );
-  }
-
-  for (const tok of preTokens) {
-    const bare = tok.normalized.replace(/'/g, '');
-    if (
-      NEGATION_AND_ADVISORY_TOKENS.has(tok.normalized) ||
-      NEGATION_AND_ADVISORY_TOKENS.has(bare)
-    ) {
-      return true;
+  // Find tokens strictly before matchStartIndex within the current sentence
+  const priorWords: string[] = [];
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    const tok = tokens[i];
+    if (tok.start >= matchStartIndex) continue;
+    if (tok.normalized === '.' || tok.normalized === '!' || tok.normalized === '?' || tok.normalized === ';') {
+      break;
+    }
+    if (/^[a-z0-9']+$/.test(tok.normalized)) {
+      priorWords.unshift(tok.normalized);
+      if (priorWords.length >= 6) break;
     }
   }
 
-  for (const bigram of NEGATION_BIGRAMS) {
-    if (preText.includes(bigram)) {
+  const windowPhrase = priorWords.join(' ');
+
+  for (const marker of PRE_TRIGGER_NEGATION_MARKERS) {
+    const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\b${escaped}\\b`, 'i');
+    if (re.test(windowPhrase)) {
       return true;
     }
-  }
-
-  // Propagate clause-initial imperative negation across coordinated lists
-  // e.g. "Never share your OTP, PIN, or transfer money to any safe account"
-  if (CLAUSE_ADVISORY_PREFIX_REGEX.test(clause)) {
-    return true;
   }
 
   return false;
 }
 
 /**
- * Deterministic negation-scoped lexical transducer.
- * Runs locally with zero network dependency as Layer 4 & offline fallback oracle.
+ * Splits input into sentence-level segments while preserving character offsets.
  */
-export function extractFallbackSignals(text: string): ExtractedSignal[] {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return [];
+function splitSentences(text: string): Array<{ text: string; offset: number }> {
+  const segments: Array<{ text: string; offset: number }> = [];
+  const regex = /[^.!?\n;]+[.!?\n;]?/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const trimmed = match[0].trim();
+    if (trimmed.length > 0) {
+      segments.push({ text: match[0], offset: match.index });
+    }
   }
+  return segments;
+}
 
-  const clauses = trimmed
-    .split(/[.!?;+\n]+/)
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
+/**
+ * Negation-scoped lexical transducer operating completely offline.
+ * Scans a 6-word pre-trigger window for negation/advisory markers so genuine bank
+ * fraud warnings ("Never share your OTP, PIN, or transfer money...") classify strictly
+ * as `polarity: 'warning'` (`BENIGN_ADVISORY`) rather than coercive requests.
+ */
+export function extractFallbackSignals(rawText: string): ExtractedSignal[] {
+  const text = rawText.trim();
+  if (!text) return [];
 
   const signals: ExtractedSignal[] = [];
   const seenKeys = new Set<string>();
 
-  for (const clause of clauses) {
-    const tokens = tokenizeWords(clause);
-    let clauseHadCoerciveMatch = false;
-    let clauseHadWarningFlip = false;
+  const pushSignal = (signal: ExtractedSignal) => {
+    const key = `${signal.tactic}:${signal.polarity}:${signal.evidenceSpan.toLowerCase()}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      signals.push(signal);
+    }
+  };
 
-    for (const rule of COERCIVE_RULES) {
-      rule.regex.lastIndex = 0;
+  const sentences = splitSentences(text);
+
+  for (const sentence of sentences) {
+    const sentText = sentence.text;
+    const isAdvisorySentence = CLAUSE_ADVISORY_FRAME.test(sentText);
+    const tokens = tokenizeWords(sentText);
+
+    // 1. Secrecy / Isolation commands (evaluated first because phrases like "don't tell Dad"
+    //    contain a negation token yet are coercive isolation demands unless framed as a bank warning).
+    SECRECY_COMMAND_PATTERN.lastIndex = 0;
+    let secMatch: RegExpExecArray | null;
+    while ((secMatch = SECRECY_COMMAND_PATTERN.exec(sentText)) !== null) {
+      if (isAdvisorySentence) {
+        pushSignal({
+          tactic: 'BENIGN_ADVISORY',
+          speakerRole: 'caller',
+          polarity: 'warning',
+          confidence: 0.9,
+          evidenceSpan: secMatch[0].trim(),
+        });
+      } else {
+        pushSignal({
+          tactic: 'SECRECY_ISOLATION',
+          speakerRole: 'caller',
+          polarity: 'request',
+          confidence: 0.9,
+          evidenceSpan: secMatch[0].trim(),
+        });
+      }
+    }
+
+    // 2. Remaining coercion tactics with 6-word pre-trigger negation/advisory scoping
+    for (const rule of TRIGGER_RULES) {
+      rule.pattern.lastIndex = 0;
       let match: RegExpExecArray | null;
-      while ((match = rule.regex.exec(clause)) !== null) {
-        clauseHadCoerciveMatch = true;
-        const span = match[0].trim();
-        const negated = isNegatedOrAdvisory(
-          clause,
+      while ((match = rule.pattern.exec(sentText)) !== null) {
+        const negatedOrAdvisory = hasPreTriggerNegation(
           tokens,
           match.index,
-          rule.tactic
+          sentText,
         );
 
-        if (negated) {
-          clauseHadWarningFlip = true;
-          const key = `BENIGN_ADVISORY:warning:${span.toLowerCase()}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            signals.push({
-              tactic: 'BENIGN_ADVISORY',
-              speakerRole: 'caller',
-              polarity: 'warning',
-              confidence: 0.9,
-              evidenceSpan: span,
-            });
-          }
+        if (negatedOrAdvisory) {
+          pushSignal({
+            tactic: 'BENIGN_ADVISORY',
+            speakerRole: 'caller',
+            polarity: 'warning',
+            confidence: 0.9,
+            evidenceSpan: match[0].trim(),
+          });
         } else {
-          const key = `${rule.tactic}:request:${span.toLowerCase()}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            signals.push({
-              tactic: rule.tactic,
-              speakerRole: 'caller',
-              polarity: 'request',
-              confidence: rule.confidence,
-              evidenceSpan: span,
-            });
-          }
+          pushSignal({
+            tactic: rule.tactic,
+            speakerRole: 'caller',
+            polarity: 'request',
+            confidence: rule.confidence,
+            evidenceSpan: match[0].trim(),
+          });
         }
       }
     }
 
-    if (
-      !clauseHadCoerciveMatch &&
-      !clauseHadWarningFlip &&
-      ADVISORY_FRAMING_REGEX.test(clause)
-    ) {
-      const match = clause.match(ADVISORY_FRAMING_REGEX);
-      const span = match ? match[0] : clause.slice(0, 60);
-      const key = `BENIGN_ADVISORY:warning:${span.toLowerCase()}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        signals.push({
-          tactic: 'BENIGN_ADVISORY',
-          speakerRole: 'caller',
-          polarity: 'warning',
-          confidence: 0.85,
-          evidenceSpan: span,
-        });
-      }
+    // 3. Explicit standalone advisory statements with no scam trigger words inside them
+    if (isAdvisorySentence && signals.length === 0) {
+      pushSignal({
+        tactic: 'BENIGN_ADVISORY',
+        speakerRole: 'caller',
+        polarity: 'warning',
+        confidence: 0.85,
+        evidenceSpan: sentText.trim().slice(0, 120),
+      });
     }
   }
 

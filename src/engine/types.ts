@@ -1,8 +1,3 @@
-/**
- * Core domain types for Main Hoon Na's 5-layer formal coercion verification engine.
- * Strict Stage 02 (The Hook) pre-loss intervention model.
- */
-
 export type TacticType =
   | 'AUTHORITY'
   | 'ARREST_THREAT'
@@ -18,24 +13,12 @@ export type Polarity = 'request' | 'warning';
 
 export type SpeakerRole = 'caller' | 'victim' | 'unknown';
 
-export type InputSource = 'scenario' | 'mic' | 'manual';
-
 export interface ExtractedSignal {
   tactic: TacticType;
   speakerRole: SpeakerRole;
   polarity: Polarity;
-  /** Heuristic signal clarity in [0, 1], NOT a calibrated probability. */
-  confidence: number;
+  confidence: number; // heuristic signal clarity in [0, 1], NOT calibrated probability
   evidenceSpan: string;
-}
-
-export interface TimedSignal extends ExtractedSignal {
-  timestampMs: number;
-}
-
-export interface AnalyzeRequest {
-  text: string;
-  timestampMs?: number;
 }
 
 export interface AnalyzeResponse {
@@ -45,65 +28,69 @@ export interface AnalyzeResponse {
   fallbackReason?: string;
 }
 
-export type RiskState = 'CALM' | 'WATCH' | 'ALERT' | 'INTERVENE';
+export type ShieldState = 'CALM' | 'WATCH' | 'ALERT' | 'INTERVENE';
 
-export type PtmtlInvariantId =
+export interface DempsterShaferMass {
+  mCoercive: number;
+  mBenign: number;
+  mIgnorance: number;
+  beliefCoercive: number;
+  plausibilityCoercive: number;
+  conflictK: number;
+  highConflictFlag: boolean;
+}
+
+export interface CusumState {
+  score: number;
+  thresholdWatch: number;
+  thresholdAlert: number;
+  thresholdIntervene: number;
+  lastTurnScore: number;
+  lastTimestampMs: number | null;
+  state: ShieldState;
+}
+
+export type InvariantId =
   | 'INV-DIGITAL-ARREST'
   | 'INV-SECRECY-ISOLATION'
   | 'INV-CLONED-URGENCY'
   | 'INV-CREDENTIAL-EXTRACTION';
 
-export interface PtmtlTrigger {
-  id: PtmtlInvariantId;
+export interface TriggeredInvariant {
+  id: InvariantId;
   label: string;
   realityAnchor: string;
   triggeredAtMs: number;
-  activateSafeWord: boolean;
+  activatesSafeWord: boolean;
 }
 
-export interface DempsterShaferMass {
-  /** Mass assigned to Coercive hypothesis C. */
-  mC: number;
-  /** Mass assigned to Benign hypothesis B. */
-  mB: number;
-  /** Epistemic ignorance mass m(Theta). */
-  mTheta: number;
-  /** Belief in coercion Bel(C) = m(C). */
-  belC: number;
-  /** Plausibility of coercion Pl(C) = 1 - m(B). */
-  plC: number;
-  /** Dempster conflict mass K in [0, 1]. */
-  conflictK: number;
-  /** True when K >= 0.99 and normalization denominator was safely clamped. */
-  highConflict: boolean;
+export interface TemporalSignalEvent {
+  tactic: TacticType;
+  polarity: Polarity;
+  timestampMs: number;
+  evidenceSpan: string;
 }
 
-export interface CusumState {
-  sT: number;
-  lastTurnScore: number;
-  lastTimestampMs: number | null;
-  state: RiskState;
+export type CialdiniBucket =
+  | 'AUTHORITY'
+  | 'URGENCY'
+  | 'ISOLATION'
+  | 'FEAR'
+  | 'CREDENTIAL'
+  | 'DISTRESS';
+
+export interface EntropyMetrics {
+  shannonBits: number;
+  activeBuckets: CialdiniBucket[];
+  bucketCounts: Record<CialdiniBucket, number>;
 }
 
-export interface EvidencePayload {
-  turnId: string;
-  text: string;
-  source: InputSource;
-  engine: 'gemini' | 'fallback';
-  riskState: RiskState;
-  signals: ExtractedSignal[];
-  firedInvariants: PtmtlInvariantId[];
-  cusumSt: number;
-  belC: number;
-  plC: number;
-}
-
-export interface EvidenceBlock {
+export interface ChainBlock {
   index: number;
   timestampMs: number;
   prevHash: string;
   hash: string;
-  payload: EvidencePayload;
+  payload: Record<string, unknown>;
 }
 
 export interface ChainVerificationResult {
@@ -112,57 +99,31 @@ export interface ChainVerificationResult {
   brokenIndex?: number;
 }
 
-export interface GuardianPresenceToken {
-  token: string;
-  shortTag: string;
+export interface SignedPresenceToken {
   sessionId: string;
   timestampMs: number;
   message: string;
-}
-
-export interface TurnRecord {
-  turnId: string;
-  timestampMs: number;
-  text: string;
-  source: InputSource;
-  engine: 'gemini' | 'fallback';
-  latencyMs: number;
-  fallbackReason?: string;
-  signals: ExtractedSignal[];
-  turnScore: number;
-  riskState: RiskState;
+  signatureHex: string;
+  shortTag: string;
 }
 
 export interface EngineSnapshot {
   sessionId: string;
-  turnCount: number;
-  riskState: RiskState;
+  state: ShieldState;
   dempsterShafer: DempsterShaferMass;
   cusum: CusumState;
-  firedInvariants: PtmtlTrigger[];
-  safeWordProtocolActive: boolean;
-  realityAnchors: string[];
-  entropyBits: number;
-  activeTactics: TacticType[];
-  lastEngine: 'gemini' | 'fallback';
+  firedInvariants: TriggeredInvariant[];
+  realityAnchor: string | null;
+  safeWordActivated: boolean;
+  entropy: EntropyMetrics;
+  lastEngineUsed: 'gemini' | 'fallback';
   lastLatencyMs: number;
   lastFallbackReason?: string;
-  firstTurnTimestampMs: number | null;
-  interveneTimestampMs: number | null;
+  evidenceChain: ChainBlock[];
+  chainHeadHash: string;
+  turnCount: number;
+  firstSignalAtMs: number | null;
+  intervenedAtMs: number | null;
   timeToInterveneMs: number | null;
-  evidenceChain: readonly EvidenceBlock[];
-  latestHash: string;
-  turns: readonly TurnRecord[];
+  activeSignals: ExtractedSignal[];
 }
-
-export const TACTIC_WEIGHTS: Record<TacticType, number> = {
-  AUTHORITY: 0.70,
-  ARREST_THREAT: 0.85,
-  SECRECY_ISOLATION: 0.78,
-  URGENCY: 0.76,
-  TRANSFER_DEMAND: 0.88,
-  CREDENTIAL_ASK: 0.90,
-  REMOTE_ACCESS: 0.90,
-  RELATIVE_DISTRESS: 0.72,
-  BENIGN_ADVISORY: 0.45,
-};

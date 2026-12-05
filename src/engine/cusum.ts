@@ -1,25 +1,34 @@
-import {
-  CusumState,
-  ExtractedSignal,
-  RiskState,
-  TACTIC_WEIGHTS,
-} from './types';
+import type { CusumState, ExtractedSignal, ShieldState, TacticType } from './types';
 
 export const CUSUM_SLACK_K = 0.18;
 export const CUSUM_DECAY_LAMBDA = 0.008; // per second
 
-export const CUSUM_THRESHOLDS = {
-  CALM_TO_WATCH: 0.45,
-  WATCH_TO_CALM: 0.25,
-  WATCH_TO_ALERT: 1.05,
-  ALERT_TO_WATCH: 0.80,
-  ALERT_TO_INTERVENE: 1.75,
-  INTERVENE_TO_ALERT: 1.35,
-} as const;
+export const THRESHOLD_WATCH_UP = 0.45;
+export const THRESHOLD_WATCH_DOWN = 0.25;
+export const THRESHOLD_ALERT_UP = 1.05;
+export const THRESHOLD_ALERT_DOWN = 0.8;
+export const THRESHOLD_INTERVENE_UP = 1.75;
+
+const REQUEST_WEIGHTS: Record<TacticType, number> = {
+  CREDENTIAL_ASK: 1.0,
+  REMOTE_ACCESS: 1.0,
+  ARREST_THREAT: 0.95,
+  TRANSFER_DEMAND: 0.9,
+  SECRECY_ISOLATION: 0.9,
+  RELATIVE_DISTRESS: 0.85,
+  AUTHORITY: 0.75,
+  URGENCY: 0.6,
+  BENIGN_ADVISORY: 0,
+};
+
+const WARNING_SUPPRESSION_WEIGHT = 0.6;
 
 export function createInitialCusumState(): CusumState {
   return {
-    sT: 0,
+    score: 0,
+    thresholdWatch: THRESHOLD_WATCH_UP,
+    thresholdAlert: THRESHOLD_ALERT_UP,
+    thresholdIntervene: THRESHOLD_INTERVENE_UP,
     lastTurnScore: 0,
     lastTimestampMs: null,
     state: 'CALM',
@@ -27,85 +36,102 @@ export function createInitialCusumState(): CusumState {
 }
 
 /**
- * Computes the polarity-signed turn score x_t.
- * Request signals contribute positively; warning/advisory signals contribute negatively.
- * Pure warning turns yield x_t <= 0, clamping S_t to 0 mathematically.
+ * Computes the polarity-signed turn impulse x_t.
+ * Aggregates per distinct (tactic, polarity) using max confidence per turn so
+ * multiple phrasings of the same tactic in one sentence do not artificially inflate CUSUM.
+ * Request signals contribute positive mass; warning/benign advisories contribute negative mass.
  */
-export function computeTurnScore(signals: readonly ExtractedSignal[]): number {
-  let score = 0;
+export function computeTurnImpulse(signals: ExtractedSignal[]): number {
+  const bestByKey = new Map<string, { signal: ExtractedSignal; conf: number }>();
+
   for (const signal of signals) {
     const conf = Math.min(1, Math.max(0, signal.confidence));
-    if (signal.polarity === 'warning' || signal.tactic === 'BENIGN_ADVISORY') {
-      score -= 0.45 * conf;
-    } else {
-      const weight = TACTIC_WEIGHTS[signal.tactic] ?? 0.5;
-      score += weight * conf;
+    const effectivePolarity =
+      signal.polarity === 'warning' || signal.tactic === 'BENIGN_ADVISORY'
+        ? 'warning'
+        : 'request';
+    const key = `${signal.tactic}:${effectivePolarity}`;
+    const existing = bestByKey.get(key);
+    if (!existing || conf > existing.conf) {
+      bestByKey.set(key, { signal, conf });
     }
   }
-  return score;
+
+  let impulse = 0;
+  for (const { signal, conf } of bestByKey.values()) {
+    if (signal.polarity === 'warning' || signal.tactic === 'BENIGN_ADVISORY') {
+      impulse -= WARNING_SUPPRESSION_WEIGHT * conf;
+    } else {
+      const weight = REQUEST_WEIGHTS[signal.tactic] ?? 0.5;
+      impulse += weight * conf;
+    }
+  }
+  return impulse;
 }
 
 /**
- * Applies hysteresis thresholds to transition the FSM risk state cleanly without flicker.
- * Hard ptMTL invariants force INTERVENE regardless of S_t magnitude.
+ * Resolves the FSM state with upward/downward hysteresis to prevent boundary flicker.
+ * Once INTERVENE is reached, it remains latched for the active call session until reset.
  */
 export function resolveHysteresisState(
-  prevState: RiskState,
-  sT: number,
-  ptmtlTriggered: boolean
-): RiskState {
-  if (ptmtlTriggered || sT >= CUSUM_THRESHOLDS.ALERT_TO_INTERVENE) {
+  prevState: ShieldState,
+  score: number,
+  hasFiredInvariant: boolean,
+): ShieldState {
+  if (prevState === 'INTERVENE' || hasFiredInvariant || score >= THRESHOLD_INTERVENE_UP) {
     return 'INTERVENE';
   }
 
-  switch (prevState) {
-    case 'CALM': {
-      if (sT >= CUSUM_THRESHOLDS.WATCH_TO_ALERT) return 'ALERT';
-      if (sT >= CUSUM_THRESHOLDS.CALM_TO_WATCH) return 'WATCH';
-      return 'CALM';
-    }
-    case 'WATCH': {
-      if (sT >= CUSUM_THRESHOLDS.WATCH_TO_ALERT) return 'ALERT';
-      if (sT < CUSUM_THRESHOLDS.WATCH_TO_CALM) return 'CALM';
-      return 'WATCH';
-    }
-    case 'ALERT': {
-      if (sT < CUSUM_THRESHOLDS.WATCH_TO_CALM) return 'CALM';
-      if (sT < CUSUM_THRESHOLDS.ALERT_TO_WATCH) return 'WATCH';
-      return 'ALERT';
-    }
-    case 'INTERVENE': {
-      if (sT < CUSUM_THRESHOLDS.WATCH_TO_CALM) return 'CALM';
-      if (sT < CUSUM_THRESHOLDS.ALERT_TO_WATCH) return 'WATCH';
-      if (sT < CUSUM_THRESHOLDS.INTERVENE_TO_ALERT) return 'ALERT';
-      return 'INTERVENE';
-    }
+  if (prevState === 'ALERT') {
+    if (score >= THRESHOLD_ALERT_DOWN) return 'ALERT';
+    if (score >= THRESHOLD_WATCH_DOWN) return 'WATCH';
+    return 'CALM';
   }
+
+  if (prevState === 'WATCH') {
+    if (score >= THRESHOLD_ALERT_UP) return 'ALERT';
+    if (score >= THRESHOLD_WATCH_DOWN) return 'WATCH';
+    return 'CALM';
+  }
+
+  // prevState === 'CALM'
+  if (score >= THRESHOLD_ALERT_UP) return 'ALERT';
+  if (score >= THRESHOLD_WATCH_UP) return 'WATCH';
+  return 'CALM';
 }
 
 /**
- * Page's One-Sided CUSUM update with exponential temporal decay and hysteresis.
+ * Applies Page's one-sided CUSUM with exponential temporal decay between turns.
  */
 export function updateCusum(
-  prev: CusumState,
-  signals: readonly ExtractedSignal[],
+  current: CusumState,
+  signals: ExtractedSignal[],
   timestampMs: number,
-  ptmtlTriggered: boolean
+  hasFiredInvariant: boolean,
 ): CusumState {
-  const dtSeconds =
-    prev.lastTimestampMs !== null
-      ? Math.max(0, (timestampMs - prev.lastTimestampMs) / 1000)
+  const deltaSeconds =
+    current.lastTimestampMs !== null && timestampMs > current.lastTimestampMs
+      ? (timestampMs - current.lastTimestampMs) / 1000
       : 0;
 
-  const decayedPrev = prev.sT * Math.exp(-CUSUM_DECAY_LAMBDA * dtSeconds);
-  const turnScore = computeTurnScore(signals);
-  const sT = Math.max(0, decayedPrev + turnScore - CUSUM_SLACK_K);
-  const state = resolveHysteresisState(prev.state, sT, ptmtlTriggered);
+  const decayedPrev =
+    deltaSeconds > 0
+      ? current.score * Math.exp(-CUSUM_DECAY_LAMBDA * deltaSeconds)
+      : current.score;
+
+  const turnImpulse = computeTurnImpulse(signals);
+  const nextScore = Math.max(0, decayedPrev + turnImpulse - CUSUM_SLACK_K);
+  const nextState = resolveHysteresisState(
+    current.state,
+    nextScore,
+    hasFiredInvariant,
+  );
 
   return {
-    sT,
-    lastTurnScore: turnScore,
+    ...current,
+    score: nextScore,
+    lastTurnScore: turnImpulse,
     lastTimestampMs: timestampMs,
-    state,
+    state: nextState,
   };
 }

@@ -7,4 +7,21 @@ body {
   background-color: #f2efe9;
   color: #1c1b18;
   margin: 0;
+  -webkit-font-smoothing: antialiased;
+}
+
+@keyframes breatheSlow {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+.animate-breathe-slow {
+  animation: breatheSlow 4s ease-in-out infinite;
 }

@@ -1,87 +1,94 @@
-import {
+import type {
+  ChainBlock,
   ChainVerificationResult,
-  EvidenceBlock,
-  EvidencePayload,
-  GuardianPresenceToken,
+  SignedPresenceToken,
 } from './types';
 
 export const GENESIS_HASH =
   '0000000000000000000000000000000000000000000000000000000000000000';
 
 /**
- * Deterministic canonical JSON serialization with sorted object keys
- * so hash verification never varies with property insertion order.
+ * Produces deterministic canonical JSON with recursively sorted object keys
+ * so hash verification is invariant to JS property insertion order.
  */
-export function canonicalJson(value: unknown): string {
+export function canonicalJSON(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+    return `[${value.map((item) => canonicalJSON(item)).join(',')}]`;
   }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
   const entries = keys
-    .filter((k) => record[k] !== undefined)
-    .map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`);
+    .filter((k) => obj[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${canonicalJSON(obj[k])}`);
   return `{${entries.join(',')}}`;
 }
 
-/**
- * Computes lowercase hex SHA-256 digest via WebCrypto (`crypto.subtle`).
- */
 export async function sha256Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest))
+  const encoder = new TextEncoder();
+  const data = encoder.encode(input);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
+  const bytes = new Uint8Array(digest);
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
 
-async function computeBlockHash(
-  prevHash: string,
-  index: number,
+export function createGenesisBlock(
+  sessionId: string,
   timestampMs: number,
-  payload: EvidencePayload
-): Promise<string> {
-  const body = canonicalJson({ index, timestampMs, payload });
-  return sha256Hex(`${prevHash}${body}`);
+): Promise<ChainBlock> {
+  return appendChainBlock(
+    [],
+    {
+      type: 'SESSION_START',
+      sessionId,
+    },
+    timestampMs,
+  );
 }
 
 /**
- * Appends a tamper-evident Haber-Stornetta hash-chained block to the ledger.
+ * Appends a Haber-Stornetta hash-linked block:
+ * H_n = SHA-256(H_{n-1} || canonicalJSON(e_n))
  */
-export async function appendEvidenceBlock(
-  chain: readonly EvidenceBlock[],
-  payload: EvidencePayload,
-  timestampMs: number
-): Promise<EvidenceBlock[]> {
+export async function appendChainBlock(
+  chain: ChainBlock[],
+  payload: Record<string, unknown>,
+  timestampMs: number,
+): Promise<ChainBlock> {
   const index = chain.length;
   const prevHash = index === 0 ? GENESIS_HASH : chain[index - 1].hash;
-  const hash = await computeBlockHash(prevHash, index, timestampMs, payload);
+  const eventRecord = {
+    index,
+    timestampMs,
+    payload,
+  };
+  const hash = await sha256Hex(`${prevHash}${canonicalJSON(eventRecord)}`);
 
-  const block: EvidenceBlock = {
+  return {
     index,
     timestampMs,
     prevHash,
     hash,
     payload,
   };
-
-  return [...chain, block];
 }
 
 /**
- * Recomputes every SHA-256 block digest from genesis to verify integrity.
+ * Recomputes every block hash from Genesis to tip.
+ * Immediately flags the first block index where linkage or payload integrity breaks.
  */
 export async function verifyChain(
-  chain: readonly EvidenceBlock[]
+  chain: ChainBlock[],
 ): Promise<ChainVerificationResult> {
-  let expectedPrev = GENESIS_HASH;
+  let expectedPrevHash = GENESIS_HASH;
 
-  for (let i = 0; i < chain.length; i++) {
+  for (let i = 0; i < chain.length; i += 1) {
     const block = chain[i];
-    if (block.index !== i || block.prevHash !== expectedPrev) {
+    if (block.index !== i || block.prevHash !== expectedPrevHash) {
       return {
         valid: false,
         checkedBlocks: i + 1,
@@ -89,11 +96,13 @@ export async function verifyChain(
       };
     }
 
-    const recomputed = await computeBlockHash(
-      block.prevHash,
-      block.index,
-      block.timestampMs,
-      block.payload
+    const eventRecord = {
+      index: block.index,
+      timestampMs: block.timestampMs,
+      payload: block.payload,
+    };
+    const recomputed = await sha256Hex(
+      `${block.prevHash}${canonicalJSON(eventRecord)}`,
     );
 
     if (recomputed !== block.hash) {
@@ -104,7 +113,7 @@ export async function verifyChain(
       };
     }
 
-    expectedPrev = block.hash;
+    expectedPrevHash = block.hash;
   }
 
   return {
@@ -114,23 +123,22 @@ export async function verifyChain(
 }
 
 /**
- * Generates an ephemeral WebCrypto SHA-256 signed guardian presence token
- * when Aryan steps into Kajal's Witness Room.
+ * Generates a WebCrypto SHA-256 signed ephemeral presence token when Aryan
+ * clicks "Step Into the Room" so Kajal's UI displays a verifiable attestation tag.
  */
-export async function signGuardianPresence(params: {
-  sessionId: string;
-  timestampMs: number;
-  localFamilySalt: string;
-  message: string;
-}): Promise<GuardianPresenceToken> {
-  const { sessionId, timestampMs, localFamilySalt, message } = params;
-  const raw = `${sessionId}|${timestampMs}|${localFamilySalt}|${message}`;
-  const token = await sha256Hex(raw);
+export async function createSignedPresenceToken(
+  sessionId: string,
+  timestampMs: number,
+  localFamilySalt: string,
+  message: string,
+): Promise<SignedPresenceToken> {
+  const material = `${sessionId}|${timestampMs}|${localFamilySalt}|${message}`;
+  const signatureHex = await sha256Hex(material);
   return {
-    token,
-    shortTag: token.slice(0, 12).toUpperCase(),
     sessionId,
     timestampMs,
     message,
+    signatureHex,
+    shortTag: signatureHex.slice(0, 12).toUpperCase(),
   };
 }

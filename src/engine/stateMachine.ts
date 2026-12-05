@@ -1,243 +1,203 @@
-import {
-  createInitialCusumState,
-  updateCusum,
-} from './cusum';
-import {
-  createInitialMass,
-  updateDempsterShafer,
-} from './dempsterShafer';
-import { computeCialdiniEntropy } from './entropy';
-import {
-  appendEvidenceBlock,
-  GENESIS_HASH,
-} from './evidenceChain';
-import { evaluatePtmtlShield } from './ptmtlShield';
-import {
+import { createInitialCusumState, updateCusum } from './cusum';
+import { createInitialDempsterShafer, updateDempsterShafer } from './dempsterShafer';
+import { computeCialdiniEntropy, createInitialEntropy } from './entropy';
+import { appendChainBlock, GENESIS_HASH } from './evidenceChain';
+import { extractFallbackSignals } from './fallbackExtractor';
+import { createInitialPtmtlState, updatePtmtlShield, type PtmtlShieldState } from './ptmtlShield';
+import type {
+  AnalyzeResponse,
+  ChainBlock,
   CusumState,
   DempsterShaferMass,
   EngineSnapshot,
-  EvidenceBlock,
   ExtractedSignal,
-  InputSource,
-  PtmtlTrigger,
-  RiskState,
-  TacticType,
-  TimedSignal,
-  TurnRecord,
 } from './types';
 
-export interface ProcessTurnInput {
-  text: string;
-  signals: ExtractedSignal[];
-  timestampMs: number;
-  source: InputSource;
-  engine: 'gemini' | 'fallback';
-  latencyMs: number;
-  fallbackReason?: string;
+function makeDefaultSessionId(): string {
+  return `mhn-${Date.now().toString(36)}`;
 }
 
+/**
+ * Unified 5-layer coercion verification orchestrator.
+ * Owns state transitions across DS Evidence, Page's CUSUM, ptMTL Shield,
+ * Cialdini Shannon Entropy, and the Haber-Stornetta SHA-256 chain.
+ */
 export class CoercionEngine {
   private sessionId: string;
-  private dempsterShafer: DempsterShaferMass;
+  private ds: DempsterShaferMass;
   private cusum: CusumState;
-  private signalHistory: TimedSignal[];
-  private firedInvariantsMap: Map<string, PtmtlTrigger>;
-  private safeWordProtocolActive: boolean;
-  private evidenceChain: EvidenceBlock[];
-  private turns: TurnRecord[];
-  private firstTurnTimestampMs: number | null;
-  private interveneTimestampMs: number | null;
-  private lastEngine: 'gemini' | 'fallback';
+  private ptmtl: PtmtlShieldState;
+  private cumulativeRequestSignals: ExtractedSignal[];
+  private lastTurnSignals: ExtractedSignal[];
+  private chain: ChainBlock[];
+  private turnCount: number;
+  private lastEngineUsed: 'gemini' | 'fallback';
   private lastLatencyMs: number;
   private lastFallbackReason?: string;
+  private firstSignalAtMs: number | null;
+  private intervenedAtMs: number | null;
 
-  constructor(sessionId = `mhn-${Date.now()}`) {
+  constructor(sessionId: string = makeDefaultSessionId()) {
     this.sessionId = sessionId;
-    this.dempsterShafer = createInitialMass();
+    this.ds = createInitialDempsterShafer();
     this.cusum = createInitialCusumState();
-    this.signalHistory = [];
-    this.firedInvariantsMap = new Map();
-    this.safeWordProtocolActive = false;
-    this.evidenceChain = [];
-    this.turns = [];
-    this.firstTurnTimestampMs = null;
-    this.interveneTimestampMs = null;
-    this.lastEngine = 'fallback';
+    this.ptmtl = createInitialPtmtlState();
+    this.cumulativeRequestSignals = [];
+    this.lastTurnSignals = [];
+    this.chain = [];
+    this.turnCount = 0;
+    this.lastEngineUsed = 'fallback';
     this.lastLatencyMs = 0;
-    this.lastFallbackReason = undefined;
+    this.firstSignalAtMs = null;
+    this.intervenedAtMs = null;
   }
 
-  public reset(newSessionId = `mhn-${Date.now()}`): EngineSnapshot {
+  public reset(newSessionId: string = makeDefaultSessionId()): EngineSnapshot {
     this.sessionId = newSessionId;
-    this.dempsterShafer = createInitialMass();
+    this.ds = createInitialDempsterShafer();
     this.cusum = createInitialCusumState();
-    this.signalHistory = [];
-    this.firedInvariantsMap = new Map();
-    this.safeWordProtocolActive = false;
-    this.evidenceChain = [];
-    this.turns = [];
-    this.firstTurnTimestampMs = null;
-    this.interveneTimestampMs = null;
-    this.lastEngine = 'fallback';
+    this.ptmtl = createInitialPtmtlState();
+    this.cumulativeRequestSignals = [];
+    this.lastTurnSignals = [];
+    this.chain = [];
+    this.turnCount = 0;
+    this.lastEngineUsed = 'fallback';
     this.lastLatencyMs = 0;
     this.lastFallbackReason = undefined;
-    return this.getSnapshot();
-  }
-
-  public async processTurn(input: ProcessTurnInput): Promise<EngineSnapshot> {
-    const {
-      text,
-      signals,
-      timestampMs,
-      source,
-      engine,
-      latencyMs,
-      fallbackReason,
-    } = input;
-
-    if (this.firstTurnTimestampMs === null) {
-      this.firstTurnTimestampMs = timestampMs;
-    }
-
-    // 1. Append new signals to bounded temporal history
-    for (const signal of signals) {
-      this.signalHistory.push({ ...signal, timestampMs });
-    }
-
-    // 2. Layer 1: Dempster-Shafer belief/plausibility/ignorance/conflict update
-    this.dempsterShafer = updateDempsterShafer(this.dempsterShafer, signals);
-
-    // 3. Layer 3: Evaluate ptMTL 120s bounded sliding-window invariants
-    const currentTriggers = evaluatePtmtlShield(this.signalHistory, timestampMs);
-    for (const trigger of currentTriggers) {
-      this.firedInvariantsMap.set(trigger.id, trigger);
-      if (trigger.activateSafeWord) {
-        this.safeWordProtocolActive = true;
-      }
-    }
-
-    const ptmtlTriggered =
-      currentTriggers.length > 0 || this.interveneTimestampMs !== null;
-
-    // 4. Layer 2: Page's One-Sided CUSUM with temporal decay & hysteresis
-    const nextCusum = updateCusum(
-      this.cusum,
-      signals,
-      timestampMs,
-      ptmtlTriggered
-    );
-
-    // Latch INTERVENE once tripped in an active call session until explicit reset()
-    const resolvedState: RiskState =
-      this.interveneTimestampMs !== null || nextCusum.state === 'INTERVENE'
-        ? 'INTERVENE'
-        : nextCusum.state;
-
-    this.cusum = {
-      ...nextCusum,
-      state: resolvedState,
-    };
-
-    if (resolvedState === 'INTERVENE' && this.interveneTimestampMs === null) {
-      this.interveneTimestampMs = timestampMs;
-    }
-
-    const turnNumber = this.turns.length + 1;
-    const turnId = `turn-${turnNumber}`;
-
-    this.lastEngine = engine;
-    this.lastLatencyMs = latencyMs;
-    this.lastFallbackReason = fallbackReason;
-
-    const turnRecord: TurnRecord = {
-      turnId,
-      timestampMs,
-      text,
-      source,
-      engine,
-      latencyMs,
-      fallbackReason,
-      signals: [...signals],
-      turnScore: this.cusum.lastTurnScore,
-      riskState: resolvedState,
-    };
-    this.turns.push(turnRecord);
-
-    // 5. Layer 5: Append tamper-evident Haber-Stornetta SHA-256 block
-    const firedInvariants = Array.from(this.firedInvariantsMap.values()).map(
-      (t) => t.id
-    );
-    this.evidenceChain = await appendEvidenceBlock(
-      this.evidenceChain,
-      {
-        turnId,
-        text,
-        source,
-        engine,
-        riskState: resolvedState,
-        signals: [...signals],
-        firedInvariants,
-        cusumSt: Number(this.cusum.sT.toFixed(6)),
-        belC: Number(this.dempsterShafer.belC.toFixed(6)),
-        plC: Number(this.dempsterShafer.plC.toFixed(6)),
-      },
-      timestampMs
-    );
-
+    this.firstSignalAtMs = null;
+    this.intervenedAtMs = null;
     return this.getSnapshot();
   }
 
   public getSnapshot(): EngineSnapshot {
-    const firedInvariants = Array.from(this.firedInvariantsMap.values());
-    const realityAnchors = firedInvariants.map((t) => t.realityAnchor);
-
-    // Active request signals in the recent 120s window for entropy & tactic display
-    const latestTs =
-      this.cusum.lastTimestampMs ??
-      (this.signalHistory.length > 0
-        ? this.signalHistory[this.signalHistory.length - 1].timestampMs
-        : 0);
-    const activeWindowSignals = this.signalHistory.filter(
-      (s) =>
-        s.polarity === 'request' &&
-        s.tactic !== 'BENIGN_ADVISORY' &&
-        latestTs - s.timestampMs <= 120_000
-    );
-
-    const activeTacticsSet = new Set<TacticType>();
-    for (const s of activeWindowSignals) {
-      activeTacticsSet.add(s.tactic);
-    }
-
-    const entropyBits = computeCialdiniEntropy(activeWindowSignals);
+    const fired = [...this.ptmtl.firedInvariants];
+    const primaryAnchor =
+      fired.length > 0 ? fired[fired.length - 1].realityAnchor : null;
+    const safeWordActivated = fired.some((inv) => inv.activatesSafeWord);
+    const entropy = computeCialdiniEntropy(this.cumulativeRequestSignals);
+    const chainHeadHash =
+      this.chain.length > 0
+        ? this.chain[this.chain.length - 1].hash
+        : GENESIS_HASH;
     const timeToInterveneMs =
-      this.firstTurnTimestampMs !== null && this.interveneTimestampMs !== null
-        ? Math.max(0, this.interveneTimestampMs - this.firstTurnTimestampMs)
+      this.firstSignalAtMs !== null && this.intervenedAtMs !== null
+        ? Math.max(0, this.intervenedAtMs - this.firstSignalAtMs)
         : null;
 
     return {
       sessionId: this.sessionId,
-      turnCount: this.turns.length,
-      riskState: this.cusum.state,
-      dempsterShafer: { ...this.dempsterShafer },
+      state: this.cusum.state,
+      dempsterShafer: { ...this.ds },
       cusum: { ...this.cusum },
-      firedInvariants: firedInvariants.map((t) => ({ ...t })),
-      safeWordProtocolActive: this.safeWordProtocolActive,
-      realityAnchors,
-      entropyBits,
-      activeTactics: Array.from(activeTacticsSet),
-      lastEngine: this.lastEngine,
+      firedInvariants: fired,
+      realityAnchor: primaryAnchor,
+      safeWordActivated,
+      entropy:
+        this.cumulativeRequestSignals.length > 0
+          ? entropy
+          : createInitialEntropy(),
+      lastEngineUsed: this.lastEngineUsed,
       lastLatencyMs: this.lastLatencyMs,
       lastFallbackReason: this.lastFallbackReason,
-      firstTurnTimestampMs: this.firstTurnTimestampMs,
-      interveneTimestampMs: this.interveneTimestampMs,
+      evidenceChain: this.chain.map((b) => ({ ...b, payload: { ...b.payload } })),
+      chainHeadHash,
+      turnCount: this.turnCount,
+      firstSignalAtMs: this.firstSignalAtMs,
+      intervenedAtMs: this.intervenedAtMs,
       timeToInterveneMs,
-      evidenceChain: [...this.evidenceChain],
-      latestHash:
-        this.evidenceChain.length > 0
-          ? this.evidenceChain[this.evidenceChain.length - 1].hash
-          : GENESIS_HASH,
-      turns: [...this.turns],
+      activeSignals: [...this.lastTurnSignals],
     };
+  }
+
+  /**
+   * Ingests an untrusted perception response (from Gemini or local fallback)
+   * through all 5 formal verification layers and returns an immutable snapshot.
+   */
+  public async ingestAnalyzeResult(
+    transcriptText: string,
+    response: AnalyzeResponse,
+    timestampMs: number = Date.now(),
+  ): Promise<EngineSnapshot> {
+    const signals = response.signals;
+    this.turnCount += 1;
+    this.lastEngineUsed = response.engine;
+    this.lastLatencyMs = response.latencyMs;
+    this.lastFallbackReason = response.fallbackReason;
+    this.lastTurnSignals = [...signals];
+
+    if (
+      this.firstSignalAtMs === null &&
+      signals.some((s) => s.polarity === 'request' && s.tactic !== 'BENIGN_ADVISORY')
+    ) {
+      this.firstSignalAtMs = timestampMs;
+    }
+
+    // Layer 1: Dempster-Shafer Evidence Theory
+    this.ds = updateDempsterShafer(this.ds, signals);
+
+    // Layer 3: ptMTL Shield (120s bounded sliding window)
+    this.ptmtl = updatePtmtlShield(this.ptmtl, signals, timestampMs);
+    const hasFiredInvariant = this.ptmtl.firedInvariants.length > 0;
+
+    // Layer 2: Page's One-Sided CUSUM + Hysteresis FSM
+    this.cusum = updateCusum(
+      this.cusum,
+      signals,
+      timestampMs,
+      hasFiredInvariant,
+    );
+
+    if (this.cusum.state === 'INTERVENE' && this.intervenedAtMs === null) {
+      this.intervenedAtMs = timestampMs;
+    }
+
+    // Layer 4: Accumulate request signals for Cialdini Diversity Entropy
+    for (const s of signals) {
+      if (s.polarity === 'request' && s.tactic !== 'BENIGN_ADVISORY') {
+        this.cumulativeRequestSignals.push(s);
+      }
+    }
+
+    // Layer 5: Append tamper-evident Haber-Stornetta SHA-256 chain block
+    const block = await appendChainBlock(
+      this.chain,
+      {
+        turn: this.turnCount,
+        text: transcriptText.slice(0, 300),
+        engine: response.engine,
+        state: this.cusum.state,
+        cusumScore: Number(this.cusum.score.toFixed(4)),
+        belCoercive: Number(this.ds.beliefCoercive.toFixed(4)),
+        plCoercive: Number(this.ds.plausibilityCoercive.toFixed(4)),
+        conflictK: Number(this.ds.conflictK.toFixed(4)),
+        firedInvariants: this.ptmtl.firedInvariants.map((inv) => inv.id),
+        signalCount: signals.length,
+      },
+      timestampMs,
+    );
+    this.chain.push(block);
+
+    return this.getSnapshot();
+  }
+
+  /**
+   * Convenience method for offline/fallback evaluation and deterministic tests.
+   */
+  public async ingestLocalText(
+    transcriptText: string,
+    timestampMs: number = Date.now(),
+  ): Promise<EngineSnapshot> {
+    const start = performance.now();
+    const signals = extractFallbackSignals(transcriptText);
+    const latencyMs = Math.max(0, Math.round(performance.now() - start));
+    return this.ingestAnalyzeResult(
+      transcriptText,
+      {
+        signals,
+        engine: 'fallback',
+        latencyMs,
+      },
+      timestampMs,
+    );
   }
 }
